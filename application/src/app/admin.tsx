@@ -132,7 +132,7 @@ export default function AdminConsoleScreen() {
   };
 
   useEffect(() => {
-    doorbellController.cancelIdleBlackout();
+    doorbellController.setIdleBlackoutSuppressed(true);
     void doorbellController.refreshClips();
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
@@ -141,7 +141,7 @@ export default function AdminConsoleScreen() {
     });
     return () => {
       sub.remove();
-      doorbellController.scheduleIdleBlackout();
+      doorbellController.setIdleBlackoutSuppressed(false);
     };
   }, []);
 

@@ -5,6 +5,8 @@ import com.oney.WebRTCModule.videoEffects.VideoFrameProcessor
 import com.oney.WebRTCModule.videoEffects.VideoFrameProcessorFactoryInterface
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
+import org.webrtc.VideoTrack
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -14,7 +16,13 @@ object DoorbellFrameCoordinator {
 
   private val registered = AtomicBoolean(false)
   private val recorder = DoorbellMp4Recorder()
+  @Volatile
   private var motionDetector: DoorbellMotionDetector? = null
+
+  private val sinkLock = Any()
+  private var attachedVideoTrack: VideoTrack? = null
+  // Keeps WebRTC VideoBroadcaster.frame_wanted() true in standby so VideoSource does not drop frames before VideoEffectProcessor runs.
+  private val keepAliveSink = VideoSink { _ -> }
 
   private data class SnapshotRequest(val path: String, val future: CompletableFuture<Boolean>)
   private val pendingSnapshot = AtomicReference<SnapshotRequest?>(null)
@@ -37,6 +45,38 @@ object DoorbellFrameCoordinator {
 
   fun attachMotionDetector(detector: DoorbellMotionDetector) {
     motionDetector = detector
+  }
+
+  fun attachVideoTrack(track: VideoTrack): Boolean {
+    synchronized(sinkLock) {
+      if (attachedVideoTrack === track) {
+        return true
+      }
+      detachVideoTrackLocked()
+      return try {
+        track.addSink(keepAliveSink)
+        attachedVideoTrack = track
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+  }
+
+  fun detachVideoTrack() {
+    synchronized(sinkLock) {
+      detachVideoTrackLocked()
+    }
+  }
+
+  private fun detachVideoTrackLocked() {
+    val prev = attachedVideoTrack ?: return
+    attachedVideoTrack = null
+    try {
+      prev.removeSink(keepAliveSink)
+    } catch (_: Throwable) {
+      // Ignore if track was already disposed by WebRTCModule
+    }
   }
 
   fun setMotionConfig(enabled: Boolean, sensitivity: Double, intervalMs: Int) {

@@ -85,6 +85,7 @@ class DoorbellController {
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private localStream: MediaStream | null = null;
+  private localStreamPromise: Promise<MediaStream> | null = null;
   private currentSessionId: string | null = null;
   private activeTransfers = new Map<string, boolean>();
   private pendingRemoteIce: RTCIceCandidate[] = [];
@@ -92,6 +93,7 @@ class DoorbellController {
   private motionSub: { remove: () => void } | null = null;
   private presenceTimer: ReturnType<typeof setInterval> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleBlackoutSuppressed = false;
   private recordStopTimer: ReturnType<typeof setTimeout> | null = null;
   private cooldownTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -207,15 +209,15 @@ class DoorbellController {
       clips,
     });
 
-    await this.refreshTelemetry();
-    await this.signaling.connect(settings);
-    await this.syncCameraAndMotion();
-    await this.syncKioskMode(false);
-
     this.motionSub?.remove();
     this.motionSub = DoorbellEngine.addMotionListener((event) => {
       void this.handleMotionDetected(event.timestamp);
     });
+
+    await this.refreshTelemetry();
+    await this.signaling.connect(settings);
+    await this.syncCameraAndMotion();
+    await this.syncKioskMode(false);
 
     if (this.presenceTimer) clearInterval(this.presenceTimer);
     this.presenceTimer = setInterval(() => {
@@ -302,6 +304,10 @@ class DoorbellController {
       return;
     }
 
+    if (this.state.initialized) {
+      void this.syncCameraAndMotion();
+    }
+
     const returnedFromBackground = DoorbellEngine.consumeActivityStopped();
     if (!returnedFromBackground) {
       this.refreshKioskStatus();
@@ -345,49 +351,75 @@ class DoorbellController {
   }
 
   private async ensureLocalStream(): Promise<MediaStream> {
-    if (this.localStream) {
+    const existingTrack = this.localStream?.getVideoTracks()[0];
+    if (this.localStream && existingTrack && existingTrack.readyState !== 'ended') {
       return this.localStream;
     }
+    if (this.localStream) {
+      this.releaseLocalStream();
+    }
+    if (this.localStreamPromise) {
+      return this.localStreamPromise;
+    }
 
-    const stream = await mediaDevices.getUserMedia({
-      audio: true,
-      video: {
-        facingMode: 'user',
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 24 },
-      },
-    });
+    this.localStreamPromise = (async () => {
+      const stream = await mediaDevices.getUserMedia({
+        audio: true,
+        video: {
+          facingMode: 'user',
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 24 },
+        },
+      });
 
-    const videoTrack = stream.getVideoTracks()[0];
-    if (videoTrack) {
-      try {
-        (videoTrack as unknown as { _setVideoEffect?: (name: string) => void })._setVideoEffect?.(
-          DoorbellEngine.PROCESSOR_NAME,
-        );
-      } catch {
-        // Fallback if processor not attached
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        try {
+          (videoTrack as unknown as { _setVideoEffect?: (name: string) => void })._setVideoEffect?.(
+            DoorbellEngine.PROCESSOR_NAME,
+          );
+        } catch {
+          // Fallback if processor not attached
+        }
+        DoorbellEngine.attachVideoTrack(videoTrack.id);
+        videoTrack.addEventListener('ended', () => {
+          if (this.localStream === stream) {
+            this.releaseLocalStream();
+          }
+        });
       }
-    }
 
-    // Mute outgoing RTP audio until a live viewer connects
-    const audioTrack = stream.getAudioTracks()[0];
-    if (audioTrack) {
-      audioTrack.enabled = this.pc !== null;
-    }
+      // Mute outgoing RTP audio until a live viewer connects
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.enabled = this.pc !== null;
+      }
 
-    this.localStream = stream;
-    this.patchState({
-      cameraActive: true,
-      localStreamUrl: stream.toURL(),
-    });
-    return stream;
+      this.localStream = stream;
+      this.patchState({
+        cameraActive: true,
+        localStreamUrl: stream.toURL(),
+      });
+      return stream;
+    })();
+
+    try {
+      return await this.localStreamPromise;
+    } finally {
+      this.localStreamPromise = null;
+    }
   }
 
   private releaseLocalStream(): void {
     if (!this.localStream) return;
-    for (const track of this.localStream.getTracks()) {
-      track.stop();
+    DoorbellEngine.detachVideoTrack();
+    try {
+      this.localStream.release(true);
+    } catch {
+      for (const track of this.localStream.getTracks()) {
+        track.stop();
+      }
     }
     this.localStream = null;
     this.patchState({
@@ -410,6 +442,15 @@ class DoorbellController {
     }
   }
 
+  setIdleBlackoutSuppressed(suppressed: boolean): void {
+    this.idleBlackoutSuppressed = suppressed;
+    if (suppressed) {
+      this.cancelIdleBlackout();
+    } else {
+      this.scheduleIdleBlackout();
+    }
+  }
+
   cancelIdleBlackout(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
@@ -420,11 +461,11 @@ class DoorbellController {
   scheduleIdleBlackout(): void {
     this.cancelIdleBlackout();
     const { settings, status } = this.state;
-    if (status !== 'standby') return;
+    if (status !== 'standby' || this.idleBlackoutSuppressed) return;
 
     const timeoutMs = Math.max(8, settings.idleTimeoutSec) * 1000;
     this.idleTimer = setTimeout(() => {
-      if (this.state.status !== 'standby') return;
+      if (this.state.status !== 'standby' || this.idleBlackoutSuppressed) return;
       if (this.state.settings.screenIdleMode === 'blackout_motion') {
         this.patchState({ isBlackedOut: true });
         void Brightness.setBrightnessAsync(0).catch(() => {});
@@ -437,7 +478,7 @@ class DoorbellController {
   private async handleMotionDetected(ts: number): Promise<void> {
     this.patchState({ lastMotionAt: ts });
 
-    if (this.state.settings.screenIdleMode === 'blackout_motion') {
+    if (this.state.settings.screenIdleMode === 'blackout_motion' && !this.idleBlackoutSuppressed) {
       await this.wakeScreen('motion');
     }
 

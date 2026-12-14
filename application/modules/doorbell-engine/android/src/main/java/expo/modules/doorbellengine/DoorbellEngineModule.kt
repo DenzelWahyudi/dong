@@ -5,19 +5,26 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.StatFs
+import com.facebook.react.bridge.ReactContext
+import com.oney.WebRTCModule.WebRTCModule
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import org.webrtc.VideoTrack
 import java.util.concurrent.TimeUnit
 
 class DoorbellEngineModule : Module() {
   private val motionDetector = DoorbellMotionDetector { score, timestamp ->
-    sendEvent(
-      "onMotionDetected",
-      mapOf(
-        "score" to score,
-        "timestamp" to timestamp
+    try {
+      sendEvent(
+        "onMotionDetected",
+        mapOf(
+          "score" to score,
+          "timestamp" to timestamp
+        )
       )
-    )
+    } catch (_: Throwable) {
+      // Ignore event emission if the React runtime is reloading or unavailable
+    }
   }
 
   override fun definition() = ModuleDefinition {
@@ -30,9 +37,28 @@ class DoorbellEngineModule : Module() {
       DoorbellFrameCoordinator.attachMotionDetector(motionDetector)
     }
 
+    OnDestroy {
+      DoorbellFrameCoordinator.detachVideoTrack()
+    }
+
     Function("ensureInitialized") {
       DoorbellFrameCoordinator.registerProcessor()
       DoorbellFrameCoordinator.attachMotionDetector(motionDetector)
+    }
+
+    Function("attachVideoTrack") { trackId: String ->
+      try {
+        val reactCtx = appContext.reactContext as? ReactContext ?: return@Function false
+        val webrtc = reactCtx.getNativeModule(WebRTCModule::class.java) ?: return@Function false
+        val track = webrtc.getTrack(-1, trackId) as? VideoTrack ?: return@Function false
+        DoorbellFrameCoordinator.attachVideoTrack(track)
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    Function("detachVideoTrack") {
+      DoorbellFrameCoordinator.detachVideoTrack()
     }
 
     Function("setMotionConfig") { enabled: Boolean, sensitivity: Double, intervalMs: Int ->

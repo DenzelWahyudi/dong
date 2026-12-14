@@ -31,6 +31,8 @@ export interface KioskStatus {
 
 interface NativeDoorbellEngineModule {
   ensureInitialized(): void;
+  attachVideoTrack(trackId: string): boolean;
+  detachVideoTrack(): void;
   setMotionConfig(enabled: boolean, sensitivity: number, intervalMs: number): void;
   setSpeakerphoneEnabled(enabled: boolean): void;
   startRecording(mp4Path: string, thumbnailPath: string, trigger: string): Promise<void>;
@@ -57,6 +59,14 @@ export function isNativeEngineAvailable(): boolean {
 
 export function ensureInitialized(): void {
   NativeModule?.ensureInitialized();
+}
+
+export function attachVideoTrack(trackId: string): boolean {
+  return NativeModule?.attachVideoTrack(trackId) ?? false;
+}
+
+export function detachVideoTrack(): void {
+  NativeModule?.detachVideoTrack();
 }
 
 export function setMotionConfig(
