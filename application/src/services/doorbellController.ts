@@ -1,0 +1,971 @@
+import * as Brightness from 'expo-brightness';
+import * as Haptics from 'expo-haptics';
+import {
+  MediaStream,
+  RTCIceCandidate,
+  RTCPeerConnection,
+  RTCSessionDescription,
+  mediaDevices,
+} from 'react-native-webrtc';
+import type RTCDataChannel from 'react-native-webrtc/lib/typescript/RTCDataChannel';
+import * as DoorbellEngine from '@/modules/doorbell-engine/src';
+import { generateRandomHex } from '@/services/crypto';
+import { sendDoorbellNtfyAlert } from '@/services/ntfy';
+import { DoorbellSignalingClient } from '@/services/signaling';
+import {
+  allocateClipPaths,
+  appendClip,
+  deleteClipById,
+  enforceStorageQuota,
+  getClipThumbnailBase64,
+  loadClipsIndex,
+  loadSettings,
+  saveSettings,
+  streamClipFileChunks,
+} from '@/services/storage';
+import type {
+  ClipMetadata,
+  DataChannelCommand,
+  DataChannelEvent,
+  DeviceTelemetrySnapshot,
+  DoorbellPresence,
+  DoorbellSettings,
+  DoorbellStatus,
+  RecordingTrigger,
+  SignalingEnvelope,
+} from '@/types/doorbell';
+
+export interface DoorbellRuntimeState {
+  initialized: boolean;
+  settings: DoorbellSettings;
+  status: DoorbellStatus;
+  mqttConnected: boolean;
+  cameraActive: boolean;
+  localStreamUrl: string | null;
+  isBlackedOut: boolean;
+  isRecording: boolean;
+  recordingTrigger: RecordingTrigger | null;
+  homeownerSpeaking: boolean;
+  cooldownRemainingSec: number;
+  lastRingAt: number | null;
+  lastMotionAt: number | null;
+  lastNtfyResult: string | null;
+  clips: ClipMetadata[];
+  telemetry: DeviceTelemetrySnapshot;
+}
+
+type StateSubscriber = (state: DoorbellRuntimeState) => void;
+type ChimeCallback = () => void;
+
+const CHUNK_SIZE_BYTES = 16 * 1024;
+const HIGH_WATERMARK_BYTES = 192 * 1024;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class DoorbellController {
+  private subscribers = new Set<StateSubscriber>();
+  private chimeCallback: ChimeCallback | null = null;
+  private signaling: DoorbellSignalingClient;
+
+  private pc: RTCPeerConnection | null = null;
+  private dataChannel: RTCDataChannel | null = null;
+  private localStream: MediaStream | null = null;
+  private currentSessionId: string | null = null;
+  private activeTransfers = new Map<string, boolean>();
+  private pendingRemoteIce: RTCIceCandidate[] = [];
+
+  private motionSub: { remove: () => void } | null = null;
+  private presenceTimer: ReturnType<typeof setInterval> | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private recordStopTimer: ReturnType<typeof setTimeout> | null = null;
+  private cooldownTimer: ReturnType<typeof setInterval> | null = null;
+
+  private activeClipAlloc: ReturnType<typeof allocateClipPaths> | null = null;
+  private activeRecordTrigger: RecordingTrigger | null = null;
+  private defaultBrightness = 0.75;
+
+  private state: DoorbellRuntimeState = {
+    initialized: false,
+    settings: {
+      doorbellName: 'Front Door',
+      doorbellId: 'dong-init',
+      pairingSecret: '',
+      adminPin: '1234',
+      websiteUrl: 'https://dong-doorbell.vercel.app',
+      brokerUrl: 'wss://broker.emqx.io:8084/mqtt',
+      ntfyServerUrl: 'https://ntfy.sh',
+      ntfyTopic: '',
+      ntfyToken: '',
+      ringCooldownSec: 15,
+      ringRecordDurationSec: 45,
+      motionLoopEnabled: false,
+      motionClipDurationSec: 20,
+      motionSensitivity: 62,
+      maxStorageMb: 1024,
+      screenIdleMode: 'blackout_motion',
+      idleTimeoutSec: 20,
+      alwaysWarmCamera: true,
+      turnServerUrl: '',
+      turnUsername: '',
+      turnCredential: '',
+    },
+    status: 'standby',
+    mqttConnected: false,
+    cameraActive: false,
+    localStreamUrl: null,
+    isBlackedOut: false,
+    isRecording: false,
+    recordingTrigger: null,
+    homeownerSpeaking: false,
+    cooldownRemainingSec: 0,
+    lastRingAt: null,
+    lastMotionAt: null,
+    lastNtfyResult: null,
+    clips: [],
+    telemetry: {
+      batteryLevel: 100,
+      isCharging: false,
+      freeStorageBytes: 0,
+      totalStorageBytes: 0,
+      recordingsBytes: 0,
+      clipCount: 0,
+    },
+  };
+
+  constructor() {
+    this.signaling = new DoorbellSignalingClient(
+      (env) => {
+        void this.handleSignal(env);
+      },
+      (connected) => {
+        this.patchState({ mqttConnected: connected });
+        if (connected) {
+          void this.publishPresenceNow();
+        }
+      },
+    );
+  }
+
+  subscribe(listener: StateSubscriber): () => void {
+    this.subscribers.add(listener);
+    listener(this.state);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  setChimeCallback(cb: ChimeCallback | null): void {
+    this.chimeCallback = cb;
+  }
+
+  getState(): DoorbellRuntimeState {
+    return this.state;
+  }
+
+  private patchState(partial: Partial<DoorbellRuntimeState>): void {
+    this.state = { ...this.state, ...partial };
+    for (const sub of this.subscribers) {
+      sub(this.state);
+    }
+  }
+
+  async initialize(): Promise<void> {
+    if (this.state.initialized) return;
+
+    DoorbellEngine.ensureInitialized();
+    try {
+      const currentB = await Brightness.getBrightnessAsync();
+      if (currentB > 0.15) this.defaultBrightness = currentB;
+    } catch {
+      // Ignore brightness read failure on unsupported devices
+    }
+
+    const settings = await loadSettings();
+    const clips = await enforceStorageQuota(settings.maxStorageMb);
+
+    this.patchState({
+      initialized: true,
+      settings,
+      clips,
+    });
+
+    await this.refreshTelemetry();
+    await this.signaling.connect(settings);
+    await this.syncCameraAndMotion();
+
+    this.motionSub?.remove();
+    this.motionSub = DoorbellEngine.addMotionListener((event) => {
+      void this.handleMotionDetected(event.timestamp);
+    });
+
+    if (this.presenceTimer) clearInterval(this.presenceTimer);
+    this.presenceTimer = setInterval(() => {
+      void this.publishPresenceNow();
+    }, 12_000);
+
+    this.scheduleIdleBlackout();
+  }
+
+  async updateSettings(next: DoorbellSettings): Promise<void> {
+    const prevBroker = this.state.settings.brokerUrl;
+    const prevId = this.state.settings.doorbellId;
+    const prevSecret = this.state.settings.pairingSecret;
+
+    await saveSettings(next);
+    const clips = await enforceStorageQuota(next.maxStorageMb);
+    this.patchState({ settings: next, clips });
+
+    const signalingChanged =
+      prevBroker !== next.brokerUrl ||
+      prevId !== next.doorbellId ||
+      prevSecret !== next.pairingSecret;
+
+    if (signalingChanged) {
+      await this.signaling.connect(next);
+    }
+
+    await this.syncCameraAndMotion();
+    this.scheduleIdleBlackout();
+    await this.publishPresenceNow();
+  }
+
+  async syncCameraAndMotion(): Promise<void> {
+    const { settings, status, isRecording } = this.state;
+    const needsCamera =
+      settings.alwaysWarmCamera ||
+      settings.motionLoopEnabled ||
+      settings.screenIdleMode === 'blackout_motion' ||
+      status !== 'standby' ||
+      isRecording;
+
+    if (needsCamera) {
+      await this.ensureLocalStream();
+      const enableMotion =
+        settings.motionLoopEnabled ||
+        settings.screenIdleMode === 'blackout_motion';
+      DoorbellEngine.setMotionConfig(
+        enableMotion,
+        settings.motionSensitivity,
+        450,
+      );
+    } else {
+      DoorbellEngine.setMotionConfig(false, settings.motionSensitivity, 450);
+      this.releaseLocalStream();
+    }
+  }
+
+  private async ensureLocalStream(): Promise<MediaStream> {
+    if (this.localStream) {
+      return this.localStream;
+    }
+
+    const stream = await mediaDevices.getUserMedia({
+      audio: true,
+      video: {
+        facingMode: 'user',
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 24 },
+      },
+    });
+
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) {
+      try {
+        (videoTrack as unknown as { _setVideoEffect?: (name: string) => void })._setVideoEffect?.(
+          DoorbellEngine.PROCESSOR_NAME,
+        );
+      } catch {
+        // Fallback if processor not attached
+      }
+    }
+
+    // Mute outgoing RTP audio until a live viewer connects
+    const audioTrack = stream.getAudioTracks()[0];
+    if (audioTrack) {
+      audioTrack.enabled = this.pc !== null;
+    }
+
+    this.localStream = stream;
+    this.patchState({
+      cameraActive: true,
+      localStreamUrl: stream.toURL(),
+    });
+    return stream;
+  }
+
+  private releaseLocalStream(): void {
+    if (!this.localStream) return;
+    for (const track of this.localStream.getTracks()) {
+      track.stop();
+    }
+    this.localStream = null;
+    this.patchState({
+      cameraActive: false,
+      localStreamUrl: null,
+    });
+  }
+
+  async wakeScreen(reason: 'tap' | 'motion' | 'ring' | 'cctv' | 'admin'): Promise<void> {
+    if (this.state.isBlackedOut) {
+      this.patchState({ isBlackedOut: false });
+      try {
+        await Brightness.setBrightnessAsync(this.defaultBrightness);
+      } catch {
+        // Ignore on unsupported platforms
+      }
+    }
+    if (reason !== 'admin') {
+      this.scheduleIdleBlackout();
+    }
+  }
+
+  cancelIdleBlackout(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  scheduleIdleBlackout(): void {
+    this.cancelIdleBlackout();
+    const { settings, status } = this.state;
+    if (status !== 'standby') return;
+
+    const timeoutMs = Math.max(8, settings.idleTimeoutSec) * 1000;
+    this.idleTimer = setTimeout(() => {
+      if (this.state.status !== 'standby') return;
+      if (this.state.settings.screenIdleMode === 'blackout_motion') {
+        this.patchState({ isBlackedOut: true });
+        void Brightness.setBrightnessAsync(0).catch(() => {});
+      } else {
+        void Brightness.setBrightnessAsync(0.18).catch(() => {});
+      }
+    }, timeoutMs);
+  }
+
+  private async handleMotionDetected(ts: number): Promise<void> {
+    this.patchState({ lastMotionAt: ts });
+
+    if (this.state.settings.screenIdleMode === 'blackout_motion') {
+      await this.wakeScreen('motion');
+    }
+
+    if (
+      this.state.settings.motionLoopEnabled &&
+      !this.state.isRecording &&
+      this.state.status === 'standby'
+    ) {
+      await this.startClipRecording(
+        'motion',
+        this.state.settings.motionClipDurationSec * 1000,
+      );
+    }
+  }
+
+  async pressDoorbell(): Promise<{ triggered: boolean; reason?: string }> {
+    if (this.state.cooldownRemainingSec > 0) {
+      return {
+        triggered: false,
+        reason: `Cooldown ${this.state.cooldownRemainingSec}s`,
+      };
+    }
+
+    const now = Date.now();
+    await this.wakeScreen('ring');
+    this.cancelIdleBlackout();
+
+    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    this.chimeCallback?.();
+
+    this.patchState({
+      status: this.pc ? this.state.status : 'ringing',
+      lastRingAt: now,
+    });
+    this.startCooldownTimer(this.state.settings.ringCooldownSec);
+
+    // Mandatory doorbell press recording
+    if (this.state.isRecording && this.activeRecordTrigger === 'motion') {
+      await this.stopClipRecording();
+    }
+    if (!this.state.isRecording) {
+      await this.startClipRecording(
+        'ring',
+        this.state.settings.ringRecordDurationSec * 1000,
+      );
+    }
+
+    // Fire ntfy notification + MQTT ring alert in parallel
+    const sessionId = this.currentSessionId || generateRandomHex(6);
+    const [ntfyRes] = await Promise.all([
+      sendDoorbellNtfyAlert(this.state.settings, now),
+      this.signaling.sendSignal('ring_alert', sessionId, {
+        ts: now,
+        doorbellName: this.state.settings.doorbellName,
+      }),
+    ]);
+
+    this.patchState({
+      lastNtfyResult: ntfyRes.ok
+        ? `Sent at ${new Date(now).toLocaleTimeString()}`
+        : `Failed: ${ntfyRes.error ?? 'Unknown error'}`,
+    });
+
+    await this.publishPresenceNow();
+    return { triggered: true };
+  }
+
+  private startCooldownTimer(seconds: number): void {
+    if (this.cooldownTimer) clearInterval(this.cooldownTimer);
+    let remaining = Math.max(0, Math.round(seconds));
+    this.patchState({ cooldownRemainingSec: remaining });
+    if (remaining <= 0) return;
+
+    this.cooldownTimer = setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        if (this.cooldownTimer) clearInterval(this.cooldownTimer);
+        this.cooldownTimer = null;
+        this.patchState({ cooldownRemainingSec: 0 });
+        if (this.state.status === 'ringing' && !this.pc) {
+          this.patchState({ status: 'standby' });
+          this.scheduleIdleBlackout();
+        }
+      } else {
+        this.patchState({ cooldownRemainingSec: remaining });
+      }
+    }, 1000);
+  }
+
+  async startClipRecording(
+    trigger: RecordingTrigger,
+    autoStopAfterMs?: number,
+  ): Promise<void> {
+    if (this.state.isRecording) return;
+    if (!DoorbellEngine.isNativeEngineAvailable()) return;
+
+    await this.ensureLocalStream();
+    const alloc = allocateClipPaths(trigger);
+    this.activeClipAlloc = alloc;
+    this.activeRecordTrigger = trigger;
+
+    try {
+      await DoorbellEngine.startRecording(
+        alloc.mp4NativePath,
+        alloc.thumbNativePath,
+        trigger,
+      );
+      this.patchState({
+        isRecording: true,
+        recordingTrigger: trigger,
+      });
+      this.sendDcEvent({
+        type: 'recording_changed',
+        isRecording: true,
+        trigger,
+      });
+      void this.publishPresenceNow();
+
+      if (this.recordStopTimer) clearTimeout(this.recordStopTimer);
+      if (autoStopAfterMs && autoStopAfterMs > 0) {
+        this.recordStopTimer = setTimeout(() => {
+          // Keep recording if a live WebRTC ring call is still active, up to safety cap
+          if (trigger === 'ring' && this.pc) {
+            this.recordStopTimer = setTimeout(() => {
+              void this.stopClipRecording();
+            }, 90_000);
+            return;
+          }
+          void this.stopClipRecording();
+        }, autoStopAfterMs);
+      }
+    } catch {
+      this.activeClipAlloc = null;
+      this.activeRecordTrigger = null;
+    }
+  }
+
+  async stopClipRecording(): Promise<ClipMetadata | null> {
+    if (this.recordStopTimer) {
+      clearTimeout(this.recordStopTimer);
+      this.recordStopTimer = null;
+    }
+    if (!this.state.isRecording || !this.activeClipAlloc) {
+      return null;
+    }
+
+    const alloc = this.activeClipAlloc;
+    const trigger = this.activeRecordTrigger ?? 'manual';
+    this.activeClipAlloc = null;
+    this.activeRecordTrigger = null;
+
+    const result = await DoorbellEngine.stopRecording();
+    this.patchState({
+      isRecording: false,
+      recordingTrigger: null,
+    });
+    this.sendDcEvent({
+      type: 'recording_changed',
+      isRecording: false,
+      trigger: null,
+    });
+
+    if (!result) {
+      void this.publishPresenceNow();
+      return null;
+    }
+
+    const metadata: ClipMetadata = {
+      id: alloc.id,
+      filename: alloc.mp4Filename,
+      thumbnailFilename: alloc.thumbFilename,
+      trigger,
+      createdAt: Date.now(),
+      durationMs: result.durationMs,
+      sizeBytes: result.sizeBytes,
+    };
+
+    await appendClip(metadata);
+    const updated = await enforceStorageQuota(this.state.settings.maxStorageMb);
+    this.patchState({ clips: updated });
+    await this.refreshTelemetry();
+    await this.publishPresenceNow();
+    void this.sendClipsList();
+    return metadata;
+  }
+
+  async deleteClip(clipId: string): Promise<void> {
+    const next = await deleteClipById(clipId);
+    this.patchState({ clips: next });
+    await this.refreshTelemetry();
+    await this.publishPresenceNow();
+  }
+
+  async refreshClips(): Promise<ClipMetadata[]> {
+    const next = await loadClipsIndex();
+    this.patchState({ clips: next });
+    await this.refreshTelemetry();
+    return next;
+  }
+
+  private async refreshTelemetry(): Promise<DeviceTelemetrySnapshot> {
+    const native = await DoorbellEngine.getDeviceTelemetry();
+    const clips = this.state.clips;
+    const recordingsBytes = clips.reduce((acc, c) => acc + c.sizeBytes, 0);
+    const telemetry: DeviceTelemetrySnapshot = {
+      ...native,
+      recordingsBytes,
+      clipCount: clips.length,
+    };
+    this.patchState({ telemetry });
+    return telemetry;
+  }
+
+  private async publishPresenceNow(): Promise<void> {
+    const telemetry = await this.refreshTelemetry();
+    const { settings, status, isRecording, recordingTrigger, lastRingAt, lastMotionAt } =
+      this.state;
+    const presence: DoorbellPresence = {
+      doorbellId: settings.doorbellId,
+      doorbellName: settings.doorbellName,
+      status,
+      online: true,
+      ts: Date.now(),
+      isRecording,
+      recordingTrigger,
+      lastRingAt,
+      lastMotionAt,
+      telemetry,
+      settingsSummary: {
+        motionLoopEnabled: settings.motionLoopEnabled,
+        motionSensitivity: settings.motionSensitivity,
+        ringRecordDurationSec: settings.ringRecordDurationSec,
+        motionClipDurationSec: settings.motionClipDurationSec,
+        maxStorageMb: settings.maxStorageMb,
+        screenIdleMode: settings.screenIdleMode,
+        ringCooldownSec: settings.ringCooldownSec,
+        idleTimeoutSec: settings.idleTimeoutSec,
+      },
+    };
+    this.signaling.publishPresence(presence);
+  }
+
+  private async handleSignal(env: SignalingEnvelope): Promise<void> {
+    switch (env.type) {
+      case 'connect_request':
+        await this.startPeerSession(env.sessionId);
+        break;
+      case 'answer':
+        if (this.pc && env.sessionId === this.currentSessionId) {
+          const sdp = env.payload.sdp as string;
+          const type = (env.payload.type as 'answer') || 'answer';
+          await this.pc.setRemoteDescription(
+            new RTCSessionDescription({ sdp, type }),
+          );
+          for (const candidate of this.pendingRemoteIce) {
+            await this.pc.addIceCandidate(candidate).catch(() => {});
+          }
+          this.pendingRemoteIce = [];
+        }
+        break;
+      case 'ice':
+        if (this.pc && env.sessionId === this.currentSessionId && env.payload.candidate) {
+          const candidate = new RTCIceCandidate(
+            env.payload.candidate as {
+              candidate: string;
+              sdpMid?: string | null;
+              sdpMLineIndex?: number | null;
+            },
+          );
+          if (this.pc.remoteDescription) {
+            await this.pc.addIceCandidate(candidate).catch(() => {});
+          } else {
+            this.pendingRemoteIce.push(candidate);
+          }
+        }
+        break;
+      case 'hangup':
+        if (env.sessionId === this.currentSessionId) {
+          await this.closePeerSession();
+        }
+        break;
+      case 'ping':
+        await this.publishPresenceNow();
+        break;
+      default:
+        break;
+    }
+  }
+
+  private buildIceServers() {
+    const servers: {
+      urls: string | string[];
+      username?: string;
+      credential?: string;
+    }[] = [
+      {
+        urls: [
+          'stun:stun.l.google.com:19302',
+          'stun:stun1.l.google.com:19302',
+          'stun:stun.cloudflare.com:3478',
+        ],
+      },
+    ];
+    const { turnServerUrl, turnUsername, turnCredential } = this.state.settings;
+    if (turnServerUrl.trim()) {
+      servers.push({
+        urls: turnServerUrl.trim(),
+        username: turnUsername.trim() || undefined,
+        credential: turnCredential.trim() || undefined,
+      });
+    }
+    return servers;
+  }
+
+  private async startPeerSession(sessionId: string): Promise<void> {
+    await this.closePeerSession();
+    await this.wakeScreen('cctv');
+    this.cancelIdleBlackout();
+
+    this.currentSessionId = sessionId;
+    this.pendingRemoteIce = [];
+
+    const stream = await this.ensureLocalStream();
+    const audioTrack = stream.getAudioTracks()[0];
+    if (audioTrack) {
+      audioTrack.enabled = true;
+    }
+
+    DoorbellEngine.setSpeakerphoneEnabled(true);
+
+    const pc = new RTCPeerConnection({
+      iceServers: this.buildIceServers(),
+    });
+    this.pc = pc;
+
+    for (const track of stream.getTracks()) {
+      pc.addTrack(track, stream);
+    }
+
+    const dc = pc.createDataChannel('dong-control', { ordered: true });
+    this.attachDataChannel(dc);
+
+    pc.addEventListener('icecandidate', (event) => {
+      if (event.candidate && this.currentSessionId === sessionId) {
+        void this.signaling.sendSignal('ice', sessionId, {
+          candidate: event.candidate.toJSON(),
+        });
+      }
+    });
+
+    pc.addEventListener('connectionstatechange', () => {
+      const connState = pc.connectionState;
+      if (connState === 'connected') {
+        this.patchState({ status: 'live_connected' });
+        void this.publishPresenceNow();
+      } else if (
+        connState === 'failed' ||
+        connState === 'disconnected' ||
+        connState === 'closed'
+      ) {
+        if (this.currentSessionId === sessionId) {
+          void this.closePeerSession();
+        }
+      }
+    });
+
+    const offer = await pc.createOffer({
+      offerToReceiveAudio: true,
+      offerToReceiveVideo: false,
+    });
+    await pc.setLocalDescription(offer);
+
+    await this.signaling.sendSignal('offer', sessionId, {
+      type: offer.type,
+      sdp: offer.sdp,
+    });
+
+    this.patchState({ status: 'live_connected' });
+    await this.publishPresenceNow();
+  }
+
+  private attachDataChannel(dc: RTCDataChannel): void {
+    this.dataChannel = dc;
+    dc.binaryType = 'arraybuffer';
+
+    dc.addEventListener('open', () => {
+      void this.sendStateSnapshot();
+    });
+
+    dc.addEventListener('message', (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const cmd = JSON.parse(ev.data) as DataChannelCommand;
+        void this.handleDataChannelCommand(cmd);
+      } catch {
+        // Ignore invalid command
+      }
+    });
+  }
+
+  private sendDcEvent(event: DataChannelEvent): void {
+    if (!this.dataChannel || this.dataChannel.readyState !== 'open') return;
+    try {
+      this.dataChannel.send(JSON.stringify(event));
+    } catch {
+      // Ignore closed channel write races
+    }
+  }
+
+  private async sendStateSnapshot(): Promise<void> {
+    const telemetry = await this.refreshTelemetry();
+    const s = this.state.settings;
+    this.sendDcEvent({
+      type: 'state_snapshot',
+      status: this.state.status,
+      isRecording: this.state.isRecording,
+      recordingTrigger: this.state.recordingTrigger,
+      telemetry,
+      settings: {
+        doorbellName: s.doorbellName,
+        ringCooldownSec: s.ringCooldownSec,
+        ringRecordDurationSec: s.ringRecordDurationSec,
+        motionLoopEnabled: s.motionLoopEnabled,
+        motionClipDurationSec: s.motionClipDurationSec,
+        motionSensitivity: s.motionSensitivity,
+        maxStorageMb: s.maxStorageMb,
+        screenIdleMode: s.screenIdleMode,
+        idleTimeoutSec: s.idleTimeoutSec,
+        alwaysWarmCamera: s.alwaysWarmCamera,
+        ntfyServerUrl: s.ntfyServerUrl,
+        ntfyTopic: s.ntfyTopic,
+        ntfyToken: s.ntfyToken,
+        websiteUrl: s.websiteUrl,
+      },
+    });
+  }
+
+  private async sendClipsList(): Promise<void> {
+    const clips = await loadClipsIndex();
+    this.patchState({ clips });
+    const withThumbs = await Promise.all(
+      clips.slice(0, 60).map(async (clip) => ({
+        ...clip,
+        thumbnailBase64: await getClipThumbnailBase64(clip),
+      })),
+    );
+    this.sendDcEvent({ type: 'clips_list', clips: withThumbs });
+  }
+
+  private async handleDataChannelCommand(cmd: DataChannelCommand): Promise<void> {
+    switch (cmd.type) {
+      case 'get_state':
+        await this.sendStateSnapshot();
+        break;
+      case 'list_clips':
+        await this.sendClipsList();
+        break;
+      case 'start_manual_record':
+        if (this.state.isRecording && this.activeRecordTrigger === 'motion') {
+          await this.stopClipRecording();
+        }
+        await this.startClipRecording('manual');
+        break;
+      case 'stop_manual_record':
+        await this.stopClipRecording();
+        break;
+      case 'delete_clip':
+        await this.deleteClip(cmd.clipId);
+        this.sendDcEvent({ type: 'clip_deleted', clipId: cmd.clipId });
+        break;
+      case 'cancel_stream':
+        this.activeTransfers.set(cmd.transferId, false);
+        break;
+      case 'stream_clip':
+        void this.handleStreamClip(cmd.transferId, cmd.clipId);
+        break;
+      case 'speaker_state':
+        this.patchState({
+          homeownerSpeaking: cmd.speaking,
+          status: cmd.speaking ? 'homeowner_speaking' : 'live_connected',
+        });
+        break;
+      case 'update_settings': {
+        const merged: DoorbellSettings = {
+          ...this.state.settings,
+          ...cmd.settings,
+        };
+        await this.updateSettings(merged);
+        this.sendDcEvent({
+          type: 'settings_updated',
+          settings: cmd.settings,
+        });
+        await this.sendStateSnapshot();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private async handleStreamClip(
+    transferId: string,
+    clipId: string,
+  ): Promise<void> {
+    const clip = this.state.clips.find((c) => c.id === clipId);
+    if (!clip || !this.dataChannel || this.dataChannel.readyState !== 'open') {
+      this.sendDcEvent({
+        type: 'clip_stream_error',
+        transferId,
+        clipId,
+        error: 'Recording not found on device.',
+      });
+      return;
+    }
+
+    this.activeTransfers.set(transferId, true);
+    this.sendDcEvent({
+      type: 'clip_stream_start',
+      transferId,
+      clipId,
+      totalBytes: clip.sizeBytes,
+      mimeType: 'video/mp4',
+    });
+
+    try {
+      await streamClipFileChunks(
+        clip,
+        CHUNK_SIZE_BYTES,
+        async (chunk) => {
+          while (
+            this.dataChannel &&
+            this.dataChannel.readyState === 'open' &&
+            this.dataChannel.bufferedAmount > HIGH_WATERMARK_BYTES
+          ) {
+            await sleep(25);
+          }
+          if (
+            !this.dataChannel ||
+            this.dataChannel.readyState !== 'open' ||
+            !this.activeTransfers.get(transferId)
+          ) {
+            return;
+          }
+          this.dataChannel.send(chunk);
+        },
+        () =>
+          !this.activeTransfers.get(transferId) ||
+          !this.dataChannel ||
+          this.dataChannel.readyState !== 'open',
+      );
+
+      if (this.activeTransfers.get(transferId)) {
+        this.sendDcEvent({
+          type: 'clip_stream_end',
+          transferId,
+          clipId,
+        });
+      }
+    } catch (err) {
+      this.sendDcEvent({
+        type: 'clip_stream_error',
+        transferId,
+        clipId,
+        error: err instanceof Error ? err.message : 'Failed reading clip',
+      });
+    } finally {
+      this.activeTransfers.delete(transferId);
+    }
+  }
+
+  async closePeerSession(): Promise<void> {
+    for (const key of this.activeTransfers.keys()) {
+      this.activeTransfers.set(key, false);
+    }
+    this.activeTransfers.clear();
+    this.currentSessionId = null;
+    this.pendingRemoteIce = [];
+
+    if (this.dataChannel) {
+      try {
+        this.dataChannel.close();
+      } catch {
+        // Ignore
+      }
+      this.dataChannel = null;
+    }
+
+    if (this.pc) {
+      try {
+        this.pc.close();
+      } catch {
+        // Ignore
+      }
+      this.pc = null;
+    }
+
+    if (this.localStream) {
+      const audioTrack = this.localStream.getAudioTracks()[0];
+      if (audioTrack) audioTrack.enabled = false;
+    }
+
+    DoorbellEngine.setSpeakerphoneEnabled(false);
+
+    if (this.state.isRecording && this.activeRecordTrigger === 'manual') {
+      await this.stopClipRecording();
+    }
+
+    this.patchState({
+      status: this.state.cooldownRemainingSec > 0 ? 'ringing' : 'standby',
+      homeownerSpeaking: false,
+    });
+
+    await this.syncCameraAndMotion();
+    this.scheduleIdleBlackout();
+    await this.publishPresenceNow();
+  }
+}
+
+export const doorbellController = new DoorbellController();
