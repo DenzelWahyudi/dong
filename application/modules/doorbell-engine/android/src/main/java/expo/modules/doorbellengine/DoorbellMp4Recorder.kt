@@ -38,6 +38,63 @@ class DoorbellMp4Recorder {
     private const val VIDEO_FPS = 20
     private const val AUDIO_BITRATE = 64_000
     private const val AUDIO_WAIT_TIMEOUT_MS = 450L
+
+    fun saveJpegThumbnail(i420: VideoFrame.I420Buffer, rotation: Int, outputPath: String): Boolean {
+      return try {
+        val w = i420.width
+        val h = i420.height
+        val nv21 = ByteArray(w * h + (w * h) / 2)
+
+        val yBuf = i420.dataY.duplicate()
+        val uBuf = i420.dataU.duplicate()
+        val vBuf = i420.dataV.duplicate()
+
+        var pos = 0
+        for (r in 0 until h) {
+          yBuf.position(r * i420.strideY)
+          yBuf.get(nv21, pos, w)
+          pos += w
+        }
+
+        val cw = w / 2
+        val ch = h / 2
+        for (r in 0 until ch) {
+          val uRow = r * i420.strideU
+          val vRow = r * i420.strideV
+          for (c in 0 until cw) {
+            nv21[pos++] = vBuf.get(vRow + c)
+            nv21[pos++] = uBuf.get(uRow + c)
+          }
+        }
+
+        val yuv = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+        val rawOut = ByteArrayOutputStream()
+        yuv.compressToJpeg(Rect(0, 0, w, h), 78, rawOut)
+        val rawBytes = rawOut.toByteArray()
+
+        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return false
+        val matrix = Matrix().apply {
+          if (rotation != 0) postRotate(rotation.toFloat())
+        }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) decoded.recycle()
+
+        val targetW = 360
+        val targetH = ((rotated.height.toFloat() / rotated.width.toFloat()) * targetW).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(rotated, targetW, targetH, true)
+        if (scaled !== rotated) rotated.recycle()
+
+        File(outputPath).parentFile?.mkdirs()
+        FileOutputStream(outputPath).use { fos ->
+          scaled.compress(Bitmap.CompressFormat.JPEG, 72, fos)
+        }
+        scaled.recycle()
+        true
+      } catch (t: Throwable) {
+        Log.w(TAG, "Failed to write thumbnail: ${t.message}")
+        false
+      }
+    }
   }
 
   private data class PendingPacket(
@@ -484,65 +541,6 @@ class DoorbellMp4Recorder {
       vDup.position(r * src.strideV)
       vDup.get(row, 0, cw)
       dst.put(row, 0, cw)
-    }
-  }
-
-  companion object Utils {
-    fun saveJpegThumbnail(i420: VideoFrame.I420Buffer, rotation: Int, outputPath: String): Boolean {
-      return try {
-        val w = i420.width
-        val h = i420.height
-        val nv21 = ByteArray(w * h + (w * h) / 2)
-
-        val yBuf = i420.dataY.duplicate()
-        val uBuf = i420.dataU.duplicate()
-        val vBuf = i420.dataV.duplicate()
-
-        var pos = 0
-        for (r in 0 until h) {
-          yBuf.position(r * i420.strideY)
-          yBuf.get(nv21, pos, w)
-          pos += w
-        }
-
-        val cw = w / 2
-        val ch = h / 2
-        for (r in 0 until ch) {
-          val uRow = r * i420.strideU
-          val vRow = r * i420.strideV
-          for (c in 0 until cw) {
-            nv21[pos++] = vBuf.get(vRow + c)
-            nv21[pos++] = uBuf.get(uRow + c)
-          }
-        }
-
-        val yuv = YuvImage(nv21, ImageFormat.NV21, w, h, null)
-        val rawOut = ByteArrayOutputStream()
-        yuv.compressToJpeg(Rect(0, 0, w, h), 78, rawOut)
-        val rawBytes = rawOut.toByteArray()
-
-        val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return false
-        val matrix = Matrix().apply {
-          if (rotation != 0) postRotate(rotation.toFloat())
-        }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-
-        val targetW = 360
-        val targetH = ((rotated.height.toFloat() / rotated.width.toFloat()) * targetW).toInt().coerceAtLeast(1)
-        val scaled = Bitmap.createScaledBitmap(rotated, targetW, targetH, true)
-        if (scaled !== rotated) rotated.recycle()
-
-        File(outputPath).parentFile?.mkdirs()
-        FileOutputStream(outputPath).use { fos ->
-          scaled.compress(Bitmap.CompressFormat.JPEG, 72, fos)
-        }
-        scaled.recycle()
-        true
-      } catch (t: Throwable) {
-        Log.w(TAG, "Failed to write thumbnail: ${t.message}")
-        false
-      }
     }
   }
 }
