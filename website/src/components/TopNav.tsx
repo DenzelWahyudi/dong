@@ -1,4 +1,4 @@
-import { BatteryCharging, BatteryMedium, HardDrive, Lock, Settings } from 'lucide-react';
+import { BatteryCharging, BatteryMedium, HardDrive, Settings } from 'lucide-react';
 import type { ViewerSnapshot } from '../services/webrtcViewer';
 import type { ViewerConfig } from '../types/doorbell';
 
@@ -6,7 +6,6 @@ interface TopNavProps {
   config: ViewerConfig;
   snapshot: ViewerSnapshot;
   onOpenSettings: () => void;
-  onLock: () => void;
 }
 
 function formatCompactMb(bytes: number): string {
@@ -16,7 +15,7 @@ function formatCompactMb(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
-export function TopNav({ config, snapshot, onOpenSettings, onLock }: TopNavProps) {
+export function TopNav({ config, snapshot, onOpenSettings }: TopNavProps) {
   const { presence, doorbellOnline, phase, telemetry } = snapshot;
 
   const statusChip = (() => {
@@ -102,14 +101,6 @@ export function TopNav({ config, snapshot, onOpenSettings, onLock }: TopNavProps
             className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-[#0f1014] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-[#171920]">
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Settings</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onLock}
-            className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-[#0f1014] px-3 py-1.5 text-xs font-medium text-zinc-400 transition hover:border-zinc-700 hover:text-white"
-            title="Lock console">
-            <Lock className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>

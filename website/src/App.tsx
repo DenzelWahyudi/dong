@@ -1,39 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
 import { LiveViewStage } from './components/LiveViewStage';
-import { PinGateScreen } from './components/PinGateScreen';
 import { RecordingsDrawer } from './components/RecordingsDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { TopNav } from './components/TopNav';
 import {
   consumeLocationPairingParams,
-  isSessionUnlocked,
   loadViewerConfig,
   saveViewerConfig,
-  setSessionUnlocked,
 } from './services/configStore';
 import { dongViewer, type ViewerSnapshot } from './services/webrtcViewer';
 import type { ViewerConfig } from './types/doorbell';
 
 export default function App() {
-  const [config, setConfig] = useState<ViewerConfig | null>(null);
-  const [unlocked, setUnlocked] = useState<boolean>(() => isSessionUnlocked());
-  const [wantsLiveViewBanner, setWantsLiveViewBanner] = useState(false);
-  const autoConnectRef = useRef(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [{ initialConfig, initialLiveParam }] = useState(() => {
+    const loaded = loadViewerConfig();
+    const { nextConfig, wantsLiveView } = consumeLocationPairingParams(loaded);
+    return { initialConfig: nextConfig, initialLiveParam: wantsLiveView };
+  });
+  const [config, setConfig] = useState<ViewerConfig>(initialConfig);
+  const autoConnectRef = useRef(initialLiveParam);
+  const [settingsOpen, setSettingsOpen] = useState(
+    () => !initialConfig.doorbellId.trim() || !initialConfig.pairingSecret.trim(),
+  );
   const [snapshot, setSnapshot] = useState<ViewerSnapshot>(() =>
     dongViewer.getSnapshot(),
   );
 
   useEffect(() => {
     const unsub = dongViewer.subscribe(setSnapshot);
-    void (async () => {
-      const loaded = await loadViewerConfig();
-      const { nextConfig, wantsLiveView: liveParam } =
-        consumeLocationPairingParams(loaded);
-      autoConnectRef.current = liveParam;
-      setWantsLiveViewBanner(liveParam);
-      setConfig(nextConfig);
-    })();
     return () => {
       unsub();
       dongViewer.stopSignaling();
@@ -41,13 +35,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!config || !unlocked) return;
     void dongViewer.startSignaling(config);
-  }, [config, unlocked]);
+  }, [config]);
 
   useEffect(() => {
     if (
-      unlocked &&
       autoConnectRef.current &&
       snapshot.mqttConnected &&
       snapshot.phase === 'disconnected'
@@ -55,30 +47,7 @@ export default function App() {
       autoConnectRef.current = false;
       void dongViewer.connectLiveView();
     }
-  }, [unlocked, snapshot.mqttConnected, snapshot.phase]);
-
-  if (!config) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#050505] text-xs tracking-widest text-zinc-500">
-        [ LOADING DONG ]
-      </div>
-    );
-  }
-
-  if (!unlocked) {
-    return (
-      <PinGateScreen
-        config={config}
-        wantsLiveView={wantsLiveViewBanner}
-        onUnlock={(updatedConfig) => {
-          saveViewerConfig(updatedConfig);
-          setConfig(updatedConfig);
-          setSessionUnlocked(true);
-          setUnlocked(true);
-        }}
-      />
-    );
-  }
+  }, [snapshot.mqttConnected, snapshot.phase]);
 
   const activeName =
     snapshot.presence?.doorbellName || config.doorbellName || 'Front Door';
@@ -89,11 +58,6 @@ export default function App() {
         config={config}
         snapshot={snapshot}
         onOpenSettings={() => setSettingsOpen(true)}
-        onLock={() => {
-          dongViewer.stopSignaling();
-          setSessionUnlocked(false);
-          setUnlocked(false);
-        }}
       />
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">

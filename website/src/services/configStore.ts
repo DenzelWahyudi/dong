@@ -1,28 +1,15 @@
-import { sha256Hex } from './crypto';
 import type { ViewerConfig } from '../types/doorbell';
 
 const STORAGE_KEY = 'dong.viewer.config.v1';
-const SESSION_UNLOCK_KEY = 'dong.viewer.unlocked.v1';
-const DEFAULT_PIN_PLAINTEXT = '1234';
 
 export const DEFAULT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
 
-export async function getDefaultPinHash(): Promise<string> {
-  return await sha256Hex(`dong-pin:${DEFAULT_PIN_PLAINTEXT}`);
-}
-
-export async function hashPin(pin: string): Promise<string> {
-  return await sha256Hex(`dong-pin:${pin.trim()}`);
-}
-
-export async function loadViewerConfig(): Promise<ViewerConfig> {
-  const defaultHash = await getDefaultPinHash();
+export function loadViewerConfig(): ViewerConfig {
   const base: ViewerConfig = {
     doorbellId: import.meta.env.VITE_DONG_DOORBELL_ID ?? '',
     pairingSecret: import.meta.env.VITE_DONG_PAIRING_SECRET ?? '',
     doorbellName: import.meta.env.VITE_DONG_NAME ?? 'Front Door',
     brokerUrl: import.meta.env.VITE_DONG_BROKER_URL ?? DEFAULT_BROKER_URL,
-    websitePinHash: defaultHash,
     turnServerUrl: import.meta.env.VITE_DONG_TURN_URL ?? '',
     turnUsername: import.meta.env.VITE_DONG_TURN_USER ?? '',
     turnCredential: import.meta.env.VITE_DONG_TURN_CREDENTIAL ?? '',
@@ -33,10 +20,13 @@ export async function loadViewerConfig(): Promise<ViewerConfig> {
     if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<ViewerConfig>;
     return {
-      ...base,
-      ...parsed,
-      websitePinHash: parsed.websitePinHash || defaultHash,
+      doorbellId: parsed.doorbellId ?? base.doorbellId,
+      pairingSecret: parsed.pairingSecret ?? base.pairingSecret,
+      doorbellName: parsed.doorbellName ?? base.doorbellName,
       brokerUrl: parsed.brokerUrl || DEFAULT_BROKER_URL,
+      turnServerUrl: parsed.turnServerUrl ?? base.turnServerUrl,
+      turnUsername: parsed.turnUsername ?? base.turnUsername,
+      turnCredential: parsed.turnCredential ?? base.turnCredential,
     };
   } catch {
     return base;
@@ -45,18 +35,6 @@ export async function loadViewerConfig(): Promise<ViewerConfig> {
 
 export function saveViewerConfig(config: ViewerConfig): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
-}
-
-export function isSessionUnlocked(): boolean {
-  return sessionStorage.getItem(SESSION_UNLOCK_KEY) === '1';
-}
-
-export function setSessionUnlocked(unlocked: boolean): void {
-  if (unlocked) {
-    sessionStorage.setItem(SESSION_UNLOCK_KEY, '1');
-  } else {
-    sessionStorage.removeItem(SESSION_UNLOCK_KEY);
-  }
 }
 
 export interface ParsedPairingUrl {

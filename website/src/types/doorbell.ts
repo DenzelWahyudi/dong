@@ -128,7 +128,6 @@ export interface ViewerConfig {
   pairingSecret: string;
   doorbellName: string;
   brokerUrl: string;
-  websitePinHash: string;
   turnServerUrl: string;
   turnUsername: string;
   turnCredential: string;

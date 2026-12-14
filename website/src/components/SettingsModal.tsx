@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Shield, Sliders, X } from 'lucide-react';
-import { DEFAULT_BROKER_URL, hashPin, parsePairingInput } from '../services/configStore';
+import { DEFAULT_BROKER_URL, parsePairingInput } from '../services/configStore';
 import type {
   RemoteDoorbellSettings,
   ScreenIdleMode,
@@ -84,7 +84,6 @@ function SettingsDialogContent({
   const [turnServerUrl, setTurnServerUrl] = useState(config.turnServerUrl);
   const [turnUsername, setTurnUsername] = useState(config.turnUsername);
   const [turnCredential, setTurnCredential] = useState(config.turnCredential);
-  const [newPin, setNewPin] = useState('');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const handlePastePairing = (val: string) => {
@@ -117,22 +116,18 @@ function SettingsDialogContent({
     setSavedNotice('Doorbell settings synced to smartphone.');
   };
 
-  const handleSavePairing = async (e: React.FormEvent) => {
+  const handleSavePairing = (e: React.FormEvent) => {
     e.preventDefault();
-    const nextPinHash =
-      newPin.trim().length >= 4 ? await hashPin(newPin) : config.websitePinHash;
     onSaveViewerConfig({
       doorbellId: doorbellId.trim(),
       pairingSecret: pairingSecret.trim(),
       doorbellName: doorbellName.trim() || config.doorbellName || 'Front Door',
       brokerUrl: brokerUrl.trim() || DEFAULT_BROKER_URL,
-      websitePinHash: nextPinHash,
       turnServerUrl: turnServerUrl.trim(),
       turnUsername: turnUsername.trim(),
       turnCredential: turnCredential.trim(),
     });
-    setNewPin('');
-    setSavedNotice('Pairing & website security saved.');
+    setSavedNotice('Pairing settings saved.');
   };
 
   return (
@@ -174,7 +169,7 @@ function SettingsDialogContent({
                 : 'border-zinc-800 bg-[#12141a] text-zinc-400 hover:text-white'
             }`}>
             <Shield className="h-3.5 w-3.5" />
-            Pairing & PIN
+            Pairing
           </button>
         </div>
 
@@ -501,7 +496,7 @@ function SettingsDialogContent({
 
               <div className="rounded-2xl border border-zinc-800/80 bg-[#08090c] p-4 space-y-3">
                 <p className="font-mono-tech text-[11px] font-bold tracking-wider text-zinc-400">
-                  [ OPTIONAL TURN RELAY & PASSCODE ]
+                  [ OPTIONAL TURN RELAY ]
                 </p>
                 <input
                   type="text"
@@ -526,28 +521,12 @@ function SettingsDialogContent({
                     className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
                   />
                 </div>
-
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-400">
-                    New Website Passcode PIN (leave blank to keep current)
-                  </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    value={newPin}
-                    onChange={(e) =>
-                      setNewPin(e.target.value.replace(/[^0-9]/g, '').slice(0, 8))
-                    }
-                    placeholder="4-8 digit PIN"
-                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
-                  />
-                </div>
               </div>
 
               <button
                 type="submit"
                 className="w-full rounded-full bg-[#D4FF00] py-2.5 text-sm font-bold text-[#050505] transition hover:bg-[#e1ff4d]">
-                Save Pairing & Security
+                Save Pairing
               </button>
             </form>
           )}
