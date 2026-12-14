@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="doorbell_device_admin_label">dong Kiosk Admin</string>
+  <string name="doorbell_device_admin_description">Enables dedicated lock-task kiosk mode for the dong video doorbell.</string>
+</resources>

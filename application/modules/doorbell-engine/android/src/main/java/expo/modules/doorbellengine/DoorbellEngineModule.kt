@@ -76,6 +76,36 @@ class DoorbellEngineModule : Module() {
       val ctx = appContext.reactContext
       readTelemetry(ctx)
     }
+
+    AsyncFunction("enterKioskMode") { forcePrompt: Boolean ->
+      val future = DoorbellKioskManager.enterKioskMode(appContext.currentActivity, forcePrompt)
+      return@AsyncFunction try {
+        future.get(2500L, TimeUnit.MILLISECONDS)
+      } catch (_: Throwable) {
+        DoorbellKioskManager.getKioskStatus(appContext.reactContext)
+      }
+    }
+
+    AsyncFunction("exitKioskMode") {
+      val future = DoorbellKioskManager.exitKioskMode(appContext.currentActivity)
+      return@AsyncFunction try {
+        future.get(2500L, TimeUnit.MILLISECONDS)
+      } catch (_: Throwable) {
+        DoorbellKioskManager.getKioskStatus(appContext.reactContext)
+      }
+    }
+
+    Function("setBackButtonBlocked") { blocked: Boolean ->
+      DoorbellKioskManager.setBackButtonBlocked(blocked)
+    }
+
+    Function("consumeActivityStopped") {
+      DoorbellKioskManager.consumeActivityStopped()
+    }
+
+    Function("getKioskStatus") {
+      DoorbellKioskManager.getKioskStatus(appContext.reactContext)
+    }
   }
 
   private fun readTelemetry(context: Context?): Map<String, Any> {

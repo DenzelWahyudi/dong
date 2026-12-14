@@ -27,6 +27,7 @@ export interface DoorbellSettings {
   screenIdleMode: ScreenIdleMode;
   idleTimeoutSec: number;
   alwaysWarmCamera: boolean;
+  kioskLockEnabled: boolean;
   turnServerUrl: string;
   turnUsername: string;
   turnCredential: string;

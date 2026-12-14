@@ -1,5 +1,6 @@
 import * as Brightness from 'expo-brightness';
 import * as Haptics from 'expo-haptics';
+import type { AppStateStatus } from 'react-native';
 import {
   MediaStream,
   RTCIceCandidate,
@@ -9,6 +10,7 @@ import {
 } from 'react-native-webrtc';
 import type RTCDataChannel from 'react-native-webrtc/lib/typescript/RTCDataChannel';
 import * as DoorbellEngine from '@/modules/doorbell-engine/src';
+import type { KioskStatus } from '@/modules/doorbell-engine/src';
 import { generateRandomHex } from '@/services/crypto';
 import { sendDoorbellNtfyAlert } from '@/services/ntfy';
 import { DoorbellSignalingClient } from '@/services/signaling';
@@ -52,6 +54,8 @@ export interface DoorbellRuntimeState {
   lastNtfyResult: string | null;
   clips: ClipMetadata[];
   telemetry: DeviceTelemetrySnapshot;
+  kioskStatus: KioskStatus;
+  kioskTemporarilyUnlocked: boolean;
 }
 
 type StateSubscriber = (state: DoorbellRuntimeState) => void;
@@ -62,6 +66,15 @@ const HIGH_WATERMARK_BYTES = 192 * 1024;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function areKioskStatusesEqual(a: KioskStatus, b: KioskStatus): boolean {
+  return (
+    a.kioskActive === b.kioskActive &&
+    a.lockTaskMode === b.lockTaskMode &&
+    a.isDeviceOwner === b.isDeviceOwner &&
+    a.backBlocked === b.backBlocked
+  );
 }
 
 class DoorbellController {
@@ -107,6 +120,7 @@ class DoorbellController {
       screenIdleMode: 'blackout_motion',
       idleTimeoutSec: 20,
       alwaysWarmCamera: true,
+      kioskLockEnabled: true,
       turnServerUrl: '',
       turnUsername: '',
       turnCredential: '',
@@ -132,6 +146,8 @@ class DoorbellController {
       recordingsBytes: 0,
       clipCount: 0,
     },
+    kioskStatus: DoorbellEngine.getKioskStatus(),
+    kioskTemporarilyUnlocked: false,
   };
 
   constructor() {
@@ -194,6 +210,7 @@ class DoorbellController {
     await this.refreshTelemetry();
     await this.signaling.connect(settings);
     await this.syncCameraAndMotion();
+    await this.syncKioskMode(false);
 
     this.motionSub?.remove();
     this.motionSub = DoorbellEngine.addMotionListener((event) => {
@@ -212,10 +229,19 @@ class DoorbellController {
     const prevBroker = this.state.settings.brokerUrl;
     const prevId = this.state.settings.doorbellId;
     const prevSecret = this.state.settings.pairingSecret;
+    const prevKioskLock = this.state.settings.kioskLockEnabled;
 
     await saveSettings(next);
     const clips = await enforceStorageQuota(next.maxStorageMb);
-    this.patchState({ settings: next, clips });
+    this.patchState({
+      settings: next,
+      clips,
+      kioskTemporarilyUnlocked: next.kioskLockEnabled
+        ? prevKioskLock
+          ? this.state.kioskTemporarilyUnlocked
+          : false
+        : false,
+    });
 
     const signalingChanged =
       prevBroker !== next.brokerUrl ||
@@ -227,8 +253,70 @@ class DoorbellController {
     }
 
     await this.syncCameraAndMotion();
+    await this.syncKioskMode(next.kioskLockEnabled && !prevKioskLock);
     this.scheduleIdleBlackout();
     await this.publishPresenceNow();
+  }
+
+  refreshKioskStatus(): KioskStatus {
+    const kioskStatus = DoorbellEngine.getKioskStatus();
+    if (!areKioskStatusesEqual(this.state.kioskStatus, kioskStatus)) {
+      this.patchState({ kioskStatus });
+    }
+    return kioskStatus;
+  }
+
+  async engageKioskMode(forcePrompt = false): Promise<KioskStatus> {
+    this.patchState({ kioskTemporarilyUnlocked: false });
+    const kioskStatus = await DoorbellEngine.enterKioskMode(forcePrompt);
+    this.patchState({ kioskStatus });
+    return kioskStatus;
+  }
+
+  async temporarilyUnlockKiosk(): Promise<KioskStatus> {
+    this.patchState({ kioskTemporarilyUnlocked: true });
+    const kioskStatus = await DoorbellEngine.exitKioskMode();
+    this.patchState({ kioskStatus });
+    return kioskStatus;
+  }
+
+  async syncKioskMode(forcePrompt = false): Promise<void> {
+    if (this.state.settings.kioskLockEnabled && !this.state.kioskTemporarilyUnlocked) {
+      await this.engageKioskMode(forcePrompt);
+    } else {
+      const kioskStatus = await DoorbellEngine.exitKioskMode();
+      this.patchState({ kioskStatus });
+    }
+  }
+
+  setBackButtonBlocked(blocked: boolean): void {
+    DoorbellEngine.setBackButtonBlocked(blocked);
+    this.refreshKioskStatus();
+  }
+
+  handleAppStateChange(
+    nextState: AppStateStatus,
+    prevState: string | null | undefined,
+  ): void {
+    if (nextState !== 'active' || prevState === 'active') {
+      return;
+    }
+
+    const returnedFromBackground = DoorbellEngine.consumeActivityStopped();
+    if (!returnedFromBackground) {
+      this.refreshKioskStatus();
+      return;
+    }
+
+    if (this.state.kioskTemporarilyUnlocked) {
+      this.patchState({ kioskTemporarilyUnlocked: false });
+    }
+
+    if (this.state.settings.kioskLockEnabled) {
+      void this.engageKioskMode(false);
+    } else {
+      this.refreshKioskStatus();
+    }
   }
 
   async syncCameraAndMotion(): Promise<void> {

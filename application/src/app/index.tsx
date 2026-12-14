@@ -1,7 +1,9 @@
 import { useAudioPlayer } from 'expo-audio';
-import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  BackHandler,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -56,6 +58,37 @@ export default function DoorbellKioskScreen() {
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   );
   const pulseProgress = useSharedValue(0);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!state.initialized) return;
+
+      const shouldLock = state.settings.kioskLockEnabled;
+      doorbellController.setBackButtonBlocked(shouldLock && !pinOpen);
+      if (shouldLock && (state.kioskTemporarilyUnlocked || !state.kioskStatus.kioskActive)) {
+        void doorbellController.engageKioskMode(state.kioskTemporarilyUnlocked);
+      }
+
+      if (Platform.OS !== 'android') return;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (!shouldLock) return false;
+        if (pinOpen) {
+          setPinOpen(false);
+          doorbellController.scheduleIdleBlackout();
+        }
+        return true;
+      });
+      return () => {
+        sub.remove();
+      };
+    }, [
+      pinOpen,
+      state.initialized,
+      state.kioskStatus.kioskActive,
+      state.kioskTemporarilyUnlocked,
+      state.settings.kioskLockEnabled,
+    ]),
+  );
 
   useEffect(() => {
     doorbellController.setChimeCallback(() => {

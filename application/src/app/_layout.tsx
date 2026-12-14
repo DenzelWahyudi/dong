@@ -4,8 +4,8 @@ import { DarkTheme, Stack, ThemeProvider } from 'expo-router';
 import { useKeepAwake } from 'expo-keep-awake';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect } from 'react';
-import { PermissionsAndroid, Platform } from 'react-native';
+import { useEffect, useRef } from 'react';
+import { AppState, BackHandler, PermissionsAndroid, Platform } from 'react-native';
 
 import { doorbellController } from '@/services/doorbellController';
 
@@ -25,6 +25,7 @@ async function ensureHardwarePermissions(): Promise<void> {
 
 export default function RootLayout() {
   useKeepAwake();
+  const appStateRef = useRef(AppState.currentState);
 
   useEffect(() => {
     let mounted = true;
@@ -37,6 +38,28 @@ export default function RootLayout() {
     })();
     return () => {
       mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextState;
+      doorbellController.handleAppStateChange(nextState, prevState);
+    });
+    return () => {
+      sub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const current = doorbellController.getState();
+      return current.settings.kioskLockEnabled && !current.kioskTemporarilyUnlocked;
+    });
+    return () => {
+      sub.remove();
     };
   }, []);
 

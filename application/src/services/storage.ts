@@ -42,6 +42,7 @@ function buildDefaultSettings(): DoorbellSettings {
     screenIdleMode: 'blackout_motion',
     idleTimeoutSec: 20,
     alwaysWarmCamera: true,
+    kioskLockEnabled: true,
     turnServerUrl: '',
     turnUsername: '',
     turnCredential: '',
@@ -66,6 +67,7 @@ export async function loadSettings(): Promise<DoorbellSettings> {
       doorbellId: parsed.doorbellId || defaults.doorbellId,
       pairingSecret: parsed.pairingSecret || defaults.pairingSecret,
       ntfyTopic: parsed.ntfyTopic || defaults.ntfyTopic,
+      kioskLockEnabled: parsed.kioskLockEnabled ?? defaults.kioskLockEnabled,
     };
   } catch {
     const defaults = buildDefaultSettings();

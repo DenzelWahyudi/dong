@@ -20,6 +20,15 @@ export interface DeviceTelemetry {
   totalStorageBytes: number;
 }
 
+export type LockTaskModeState = 'none' | 'locked' | 'pinned';
+
+export interface KioskStatus {
+  kioskActive: boolean;
+  lockTaskMode: LockTaskModeState;
+  isDeviceOwner: boolean;
+  backBlocked: boolean;
+}
+
 interface NativeDoorbellEngineModule {
   ensureInitialized(): void;
   setMotionConfig(enabled: boolean, sensitivity: number, intervalMs: number): void;
@@ -29,6 +38,11 @@ interface NativeDoorbellEngineModule {
   isRecording(): boolean;
   captureSnapshot(jpegPath: string): Promise<boolean>;
   getDeviceTelemetry(): Promise<DeviceTelemetry>;
+  enterKioskMode(forcePrompt: boolean): Promise<KioskStatus>;
+  exitKioskMode(): Promise<KioskStatus>;
+  setBackButtonBlocked(blocked: boolean): void;
+  consumeActivityStopped(): boolean;
+  getKioskStatus(): KioskStatus;
   addListener(eventName: string, listener: (event: any) => void): EventSubscription;
 }
 
@@ -102,4 +116,37 @@ export function addMotionListener(
   listener: (event: MotionDetectedEvent) => void,
 ): EventSubscription | null {
   return NativeModule?.addListener('onMotionDetected', listener) ?? null;
+}
+
+const FALLBACK_KIOSK_STATUS: KioskStatus = {
+  kioskActive: false,
+  lockTaskMode: 'none',
+  isDeviceOwner: false,
+  backBlocked: false,
+};
+
+export async function enterKioskMode(forcePrompt = false): Promise<KioskStatus> {
+  if (!NativeModule) {
+    return FALLBACK_KIOSK_STATUS;
+  }
+  return await NativeModule.enterKioskMode(forcePrompt);
+}
+
+export async function exitKioskMode(): Promise<KioskStatus> {
+  if (!NativeModule) {
+    return FALLBACK_KIOSK_STATUS;
+  }
+  return await NativeModule.exitKioskMode();
+}
+
+export function setBackButtonBlocked(blocked: boolean): void {
+  NativeModule?.setBackButtonBlocked(blocked);
+}
+
+export function consumeActivityStopped(): boolean {
+  return NativeModule?.consumeActivityStopped() ?? false;
+}
+
+export function getKioskStatus(): KioskStatus {
+  return NativeModule?.getKioskStatus() ?? FALLBACK_KIOSK_STATUS;
 }

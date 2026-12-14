@@ -1,11 +1,14 @@
 import { useAudioPlayer } from 'expo-audio';
 import { Image } from 'expo-image';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  AppState,
+  BackHandler,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   Share,
@@ -131,10 +134,45 @@ export default function AdminConsoleScreen() {
   useEffect(() => {
     doorbellController.cancelIdleBlackout();
     void doorbellController.refreshClips();
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        doorbellController.refreshKioskStatus();
+      }
+    });
     return () => {
+      sub.remove();
       doorbellController.scheduleIdleBlackout();
     };
   }, []);
+
+  const handleBackToDoorbell = useCallback(() => {
+    doorbellController.scheduleIdleBlackout();
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/');
+    }
+  }, [router]);
+
+  useFocusEffect(
+    useCallback(() => {
+      doorbellController.setBackButtonBlocked(false);
+      doorbellController.refreshKioskStatus();
+
+      if (Platform.OS !== 'android') return;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (activeClip) {
+          setActiveClip(null);
+          return true;
+        }
+        handleBackToDoorbell();
+        return true;
+      });
+      return () => {
+        sub.remove();
+      };
+    }, [activeClip, handleBackToDoorbell]),
+  );
 
   const pairingUrl = useMemo(() => {
     const base = draft.websiteUrl.trim().replace(/\/$/, '') || 'https://dong-doorbell.vercel.app';
@@ -151,11 +189,6 @@ export default function AdminConsoleScreen() {
     if (clipFilter === 'all') return state.clips;
     return state.clips.filter((c) => c.trigger === clipFilter);
   }, [clipFilter, state.clips]);
-
-  const handleBackToDoorbell = () => {
-    doorbellController.scheduleIdleBlackout();
-    router.back();
-  };
 
   const handleSaveSettings = async () => {
     setSaving(true);
@@ -192,6 +225,37 @@ export default function AdminConsoleScreen() {
       setStatusBanner('Unable to play chime.');
     }
   };
+
+  const handleExitKiosk = async () => {
+    await doorbellController.temporarilyUnlockKiosk();
+    setStatusBanner(
+      'Kiosk unlocked. You can now switch apps or use navigation buttons.',
+    );
+  };
+
+  const handleLockKiosk = async () => {
+    const status = await doorbellController.engageKioskMode(true);
+    setStatusBanner(
+      status.lockTaskMode === 'locked'
+        ? 'Device Owner Kiosk Lock active.'
+        : status.lockTaskMode === 'pinned'
+          ? 'Screen Pinning active.'
+          : 'Immersive kiosk lock active. Confirm Android pin prompt if shown.',
+    );
+  };
+
+  const kioskStatusLabel = useMemo(() => {
+    if (state.kioskStatus.lockTaskMode === 'locked') {
+      return 'Device Owner Lock Active · Home, Recents, notifications & Back disabled';
+    }
+    if (state.kioskStatus.lockTaskMode === 'pinned') {
+      return 'Screen Pinning Active · App switching and navigation disabled';
+    }
+    if (state.kioskStatus.kioskActive) {
+      return 'Immersive Guard Active · Nav bar hidden & Back blocked';
+    }
+    return 'Unlocked · System navigation and app switching allowed';
+  }, [state.kioskStatus.kioskActive, state.kioskStatus.lockTaskMode]);
 
   const handleSharePairing = async () => {
     await Share.share({
@@ -346,6 +410,28 @@ export default function AdminConsoleScreen() {
               {state.lastNtfyResult && (
                 <Text style={styles.helperText}>
                   Last ntfy: {state.lastNtfyResult}
+                </Text>
+              )}
+            </View>
+
+            {/* Kiosk Lock Control */}
+            <View style={styles.sectionCard}>
+              <Text style={styles.cardLabel}>[ KIOSK LOCK ]</Text>
+              <Text style={styles.helperText}>{kioskStatusLabel}</Text>
+              <View style={styles.actionRow}>
+                <Pressable onPress={handleExitKiosk} style={styles.secondaryBtn}>
+                  <Text style={styles.secondaryBtnText}>Exit Kiosk Mode</Text>
+                </Pressable>
+                <Pressable
+                  onPress={handleLockKiosk}
+                  style={[styles.secondaryBtn, styles.accentPill]}>
+                  <Text style={styles.accentPillText}>Lock Kiosk Now</Text>
+                </Pressable>
+              </View>
+              {!state.kioskStatus.isDeviceOwner && (
+                <Text style={styles.helperText}>
+                  For silent zero-prompt lock on a dedicated Android device, run via ADB once:{'\n'}
+                  adb shell dpm set-device-owner com.dong.doorbell/expo.modules.doorbellengine.DoorbellDeviceAdminReceiver
                 </Text>
               )}
             </View>
@@ -515,6 +601,23 @@ export default function AdminConsoleScreen() {
 
             <View style={styles.sectionCard}>
               <Text style={styles.cardLabel}>[ OUTDOOR KIOSK & SCREEN ]</Text>
+              <View style={styles.toggleRow}>
+                <View style={styles.toggleInfo}>
+                  <Text style={styles.rowTitle}>Lock App in Kiosk Mode</Text>
+                  <Text style={styles.rowSub}>
+                    Prevent switching apps and hide/disable Android navigation buttons when opened
+                  </Text>
+                </View>
+                <Switch
+                  value={draft.kioskLockEnabled}
+                  onValueChange={(val) =>
+                    setDraft((p) => ({ ...p, kioskLockEnabled: val }))
+                  }
+                  trackColor={{ false: '#232630', true: '#D4FF00' }}
+                  thumbColor="#050505"
+                />
+              </View>
+
               <Text style={styles.inputLabel}>Screen Idle Behavior</Text>
               <View style={styles.chipRow}>
                 <Pressable
