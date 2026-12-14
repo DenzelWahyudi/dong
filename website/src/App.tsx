@@ -60,10 +60,10 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Primary Live Stage */}
-          <div className="lg:col-span-8">
+      <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6 sm:py-6">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+          {/* Primary Portrait Live Stage */}
+          <div className="mx-auto w-full max-w-md lg:col-span-5 lg:max-w-none">
             <LiveViewStage
               doorbellName={activeName}
               snapshot={snapshot}
@@ -73,9 +73,12 @@ export default function App() {
               onToggleManualRecord={() => dongViewer.toggleManualRecording()}
               onDismissRing={() => dongViewer.dismissRingBanner()}
             />
+          </div>
 
+          {/* Telemetry & Local Smartphone Footage Archive */}
+          <div className="flex flex-col gap-5 lg:col-span-7">
             {/* Status Bento Strip */}
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
               <div className="rounded-2xl border border-zinc-800/80 bg-[#0b0c10] p-3.5">
                 <p className="font-mono-tech text-[10px] font-bold tracking-widest text-zinc-500">
                   [ RING RECORDING ]
@@ -123,10 +126,7 @@ export default function App() {
                 </p>
               </div>
             </div>
-          </div>
 
-          {/* Local Smartphone Footage Archive */}
-          <div className="lg:col-span-4">
             <RecordingsDrawer
               snapshot={snapshot}
               onConnect={() => void dongViewer.connectLiveView()}

@@ -171,7 +171,7 @@ export function RecordingsDrawer({
                   <button
                     type="button"
                     onClick={() => handleOpenClip(clip)}
-                    className="relative h-16 w-24 shrink-0 overflow-hidden rounded-xl bg-zinc-900">
+                    className="relative h-20 w-12 shrink-0 overflow-hidden rounded-xl bg-zinc-900">
                     {clip.thumbnailBase64 ? (
                       <img
                         src={`data:image/jpeg;base64,${clip.thumbnailBase64}`}
@@ -243,36 +243,36 @@ export function RecordingsDrawer({
       {/* Clip Playback Modal */}
       {activeClip && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-3xl overflow-hidden rounded-3xl border border-zinc-800 bg-[#0b0c10] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-zinc-800/80 px-5 py-3.5">
-              <div className="flex items-center gap-2.5">
+          <div className="w-full max-w-md overflow-hidden rounded-3xl border border-zinc-800 bg-[#0b0c10] shadow-2xl">
+            <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 px-5 py-3.5">
+              <div className="flex min-w-0 items-center gap-2.5">
                 <span
-                  className={`font-mono-tech rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${triggerBadgeStyles(activeClip.trigger)}`}>
+                  className={`font-mono-tech shrink-0 rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${triggerBadgeStyles(activeClip.trigger)}`}>
                   {activeClip.trigger}
                 </span>
-                <span className="text-sm font-semibold text-white">
+                <span className="truncate text-sm font-semibold text-white">
                   {new Date(activeClip.createdAt).toLocaleString()}
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedClipId(null)}
-                className="rounded-full border border-zinc-800 p-1.5 text-zinc-400 hover:text-white">
+                className="shrink-0 rounded-full border border-zinc-800 p-1.5 text-zinc-400 hover:text-white">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="bg-black">
+            <div className="flex justify-center bg-black">
               {activeClipUrl ? (
                 <video
                   src={activeClipUrl}
                   controls
                   autoPlay
                   playsInline
-                  className="max-h-[70vh] w-full"
+                  className="max-h-[70dvh] w-full object-contain"
                 />
               ) : (
-                <div className="flex aspect-video flex-col items-center justify-center gap-3 text-center">
+                <div className="flex aspect-[9/16] max-h-[70dvh] w-full flex-col items-center justify-center gap-3 px-6 text-center">
                   <Loader2 className="h-8 w-8 animate-spin text-[#D4FF00]" />
                   <p className="text-sm font-medium text-zinc-200">
                     Fetching MP4 directly from smartphone storage…
