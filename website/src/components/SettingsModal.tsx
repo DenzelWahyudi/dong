@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Shield, Sliders, X } from 'lucide-react';
 import { DEFAULT_BROKER_URL, parsePairingInput } from '../services/configStore';
 import type {
@@ -86,6 +86,14 @@ function SettingsDialogContent({
   const [turnCredential, setTurnCredential] = useState(config.turnCredential);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, []);
+
   const handlePastePairing = (val: string) => {
     setPairingPaste(val);
     const parsed = parsePairingInput(val);
@@ -131,9 +139,9 @@ function SettingsDialogContent({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-zinc-800 bg-[#0b0c10] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800/80 px-5 py-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-hidden overscroll-none bg-black/85 p-3 backdrop-blur-sm sm:p-4">
+      <div className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#0b0c10] shadow-2xl sm:max-h-[88dvh] sm:rounded-3xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 px-4 py-3 sm:px-5 sm:py-4">
           <div className="flex items-center gap-2.5">
             <span className="font-mono-tech text-xs font-bold tracking-widest text-[#D4FF00]">
               [ DONG SETTINGS ]
@@ -148,7 +156,7 @@ function SettingsDialogContent({
         </div>
 
         {/* Tabs */}
-        <div className="flex gap-2 border-b border-zinc-900 px-5 py-3">
+        <div className="flex shrink-0 gap-2 border-b border-zinc-900 px-4 py-2.5 sm:px-5 sm:py-3">
           <button
             type="button"
             onClick={() => setTab('rules')}
@@ -174,13 +182,13 @@ function SettingsDialogContent({
         </div>
 
         {savedNotice && (
-          <div className="mx-5 mt-3 flex items-center gap-2 rounded-xl border border-[#D4FF00]/30 bg-[#D4FF00]/10 px-3.5 py-2 text-xs font-medium text-[#D4FF00]">
+          <div className="mx-4 mt-3 flex shrink-0 items-center gap-2 rounded-xl border border-[#D4FF00]/30 bg-[#D4FF00]/10 px-3.5 py-2 text-xs font-medium text-[#D4FF00] sm:mx-5">
             <Check className="h-3.5 w-3.5" />
             {savedNotice}
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
           {tab === 'rules' ? (
             !isLiveConnected ? (
               <div className="rounded-2xl border border-dashed border-zinc-800 bg-[#07080b] p-6 text-center">
@@ -353,7 +361,7 @@ function SettingsDialogContent({
                         max={120}
                         value={idleTimeoutSec}
                         onChange={(e) => setIdleTimeoutSec(Number(e.target.value))}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                     <div>
@@ -366,7 +374,7 @@ function SettingsDialogContent({
                         max={90}
                         value={ringCooldownSec}
                         onChange={(e) => setRingCooldownSec(Number(e.target.value))}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                   </div>
@@ -380,7 +388,7 @@ function SettingsDialogContent({
                         type="text"
                         value={doorbellName}
                         onChange={(e) => setDoorbellName(e.target.value)}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                     <div>
@@ -391,7 +399,7 @@ function SettingsDialogContent({
                         type="text"
                         value={websiteUrl}
                         onChange={(e) => setWebsiteUrl(e.target.value)}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                   </div>
@@ -405,7 +413,7 @@ function SettingsDialogContent({
                         type="text"
                         value={ntfyServerUrl}
                         onChange={(e) => setNtfyServerUrl(e.target.value)}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                     <div>
@@ -416,7 +424,7 @@ function SettingsDialogContent({
                         type="text"
                         value={ntfyTopic}
                         onChange={(e) => setNtfyTopic(e.target.value)}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                       />
                     </div>
                   </div>
@@ -430,7 +438,7 @@ function SettingsDialogContent({
                       value={ntfyToken}
                       onChange={(e) => setNtfyToken(e.target.value)}
                       placeholder="tk_..."
-                      className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                      className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                     />
                   </div>
                 </div>
@@ -453,7 +461,7 @@ function SettingsDialogContent({
                   value={pairingPaste}
                   onChange={(e) => handlePastePairing(e.target.value)}
                   placeholder="https://.../?d=dong-...&k=..."
-                  className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
+                  className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2.5 text-base text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00] sm:text-xs"
                 />
               </div>
 
@@ -466,7 +474,7 @@ function SettingsDialogContent({
                     type="text"
                     value={doorbellId}
                     onChange={(e) => setDoorbellId(e.target.value)}
-                    className="font-mono-tech w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                    className="font-mono-tech w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                   />
                 </div>
                 <div>
@@ -477,7 +485,7 @@ function SettingsDialogContent({
                     type="text"
                     value={brokerUrl}
                     onChange={(e) => setBrokerUrl(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                   />
                 </div>
               </div>
@@ -490,7 +498,7 @@ function SettingsDialogContent({
                   type="password"
                   value={pairingSecret}
                   onChange={(e) => setPairingSecret(e.target.value)}
-                  className="font-mono-tech w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white outline-none focus:border-[#D4FF00]"
+                  className="font-mono-tech w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
                 />
               </div>
 
@@ -503,7 +511,7 @@ function SettingsDialogContent({
                   value={turnServerUrl}
                   onChange={(e) => setTurnServerUrl(e.target.value)}
                   placeholder="turn:relay.example.com:3478 (optional)"
-                  className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
+                  className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00] sm:text-xs"
                 />
                 <div className="grid gap-3 sm:grid-cols-2">
                   <input
@@ -511,14 +519,14 @@ function SettingsDialogContent({
                     value={turnUsername}
                     onChange={(e) => setTurnUsername(e.target.value)}
                     placeholder="TURN username"
-                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
+                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00] sm:text-xs"
                   />
                   <input
                     type="password"
                     value={turnCredential}
                     onChange={(e) => setTurnCredential(e.target.value)}
                     placeholder="TURN credential"
-                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-xs text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00]"
+                    className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white placeholder-zinc-600 outline-none focus:border-[#D4FF00] sm:text-xs"
                   />
                 </div>
               </div>

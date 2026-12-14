@@ -1,6 +1,9 @@
+import { useEffect, useRef, useState } from 'react';
 import { BatteryCharging, BatteryMedium, HardDrive, Settings } from 'lucide-react';
 import type { ViewerSnapshot } from '../services/webrtcViewer';
 import type { ViewerConfig } from '../types/doorbell';
+
+const SETTINGS_HOLD_MS = 3000;
 
 interface TopNavProps {
   config: ViewerConfig;
@@ -17,6 +20,58 @@ function formatCompactMb(bytes: number): string {
 
 export function TopNav({ config, snapshot, onOpenSettings }: TopNavProps) {
   const { presence, doorbellOnline, phase, telemetry } = snapshot;
+  const [isHoldingSettings, setIsHoldingSettings] = useState(false);
+  const [showHoldHint, setShowHoldHint] = useState(false);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdCompletedRef = useRef(false);
+
+  const clearHoldTimers = () => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+    };
+  }, []);
+
+  const startHold = () => {
+    clearHoldTimers();
+    if (hintTimerRef.current) {
+      clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    holdCompletedRef.current = false;
+    setShowHoldHint(false);
+    setIsHoldingSettings(true);
+
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      holdCompletedRef.current = true;
+      setIsHoldingSettings(false);
+      onOpenSettings();
+    }, SETTINGS_HOLD_MS);
+  };
+
+  const cancelHold = (showHintOnEarlyRelease: boolean) => {
+    const wasHolding = holdTimerRef.current !== null;
+    clearHoldTimers();
+    setIsHoldingSettings(false);
+
+    if (showHintOnEarlyRelease && wasHolding && !holdCompletedRef.current) {
+      setShowHoldHint(true);
+      if (hintTimerRef.current) clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = setTimeout(() => {
+        setShowHoldHint(false);
+        hintTimerRef.current = null;
+      }, 1500);
+    }
+  };
 
   const statusChip = (() => {
     if (phase === 'live') {
@@ -97,10 +152,57 @@ export function TopNav({ config, snapshot, onOpenSettings }: TopNavProps) {
 
           <button
             type="button"
-            onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-[#0f1014] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-[#171920]">
-            <Settings className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Settings</span>
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse' && e.button !== 0) return;
+              startHold();
+            }}
+            onPointerUp={() => cancelHold(true)}
+            onPointerCancel={() => cancelHold(false)}
+            onPointerLeave={() => cancelHold(false)}
+            onBlur={() => cancelHold(false)}
+            onKeyDown={(e) => {
+              if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+                e.preventDefault();
+                startHold();
+              }
+            }}
+            onKeyUp={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                cancelHold(true);
+              }
+            }}
+            onContextMenu={(e) => e.preventDefault()}
+            title="Hold for 3 seconds to open settings"
+            aria-label="Hold for 3 seconds to open settings"
+            className={`relative inline-flex select-none touch-none items-center gap-1.5 overflow-hidden rounded-full border px-3.5 py-1.5 text-xs font-medium transition [-webkit-touch-callout:none] ${
+              isHoldingSettings
+                ? 'border-[#D4FF00]/60 bg-[#0f1014] text-white'
+                : 'border-zinc-800 bg-[#0f1014] text-zinc-200 hover:border-zinc-700 hover:bg-[#171920]'
+            }`}>
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 origin-left bg-[#D4FF00]/20 transition-transform ease-linear ${
+                isHoldingSettings
+                  ? 'scale-x-100 duration-[3000ms]'
+                  : 'scale-x-0 duration-150'
+              }`}
+            />
+            <Settings
+              className={`relative z-10 h-3.5 w-3.5 transition-colors ${
+                isHoldingSettings ? 'animate-spin text-[#D4FF00]' : ''
+              }`}
+            />
+            <span
+              className={`relative z-10 ${
+                isHoldingSettings || showHoldHint ? 'inline' : 'hidden sm:inline'
+              }`}>
+              {isHoldingSettings
+                ? 'Hold…'
+                : showHoldHint
+                  ? 'Hold 3s'
+                  : 'Settings'}
+            </span>
           </button>
         </div>
       </div>

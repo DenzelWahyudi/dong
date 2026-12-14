@@ -4,10 +4,8 @@ import {
   Camera,
   Circle,
   Loader2,
-  Maximize2,
   Mic,
   MicOff,
-  Minimize2,
   PhoneOff,
   Radio,
   Scaling,
@@ -54,11 +52,9 @@ export function LiveViewStage({
   onDismissRing,
 }: LiveViewStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
   const [handsFreeRequested, setHandsFreeRequested] = useState(false);
   const [videoFit, setVideoFit] = useState<'contain' | 'cover'>('contain');
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamDims, setStreamDims] = useState<StreamDimensions | null>(null);
 
   const isLive = snapshot.phase === 'live' && snapshot.remoteStream !== null;
@@ -73,16 +69,6 @@ export function LiveViewStage({
     if (!el) return;
     el.srcObject = snapshot.remoteStream ?? null;
   }, [snapshot.remoteStream]);
-
-  useEffect(() => {
-    const handleFullscreenChange = () => {
-      setIsFullscreen(document.fullscreenElement === stageRef.current);
-    };
-    document.addEventListener('fullscreenchange', handleFullscreenChange);
-    return () => {
-      document.removeEventListener('fullscreenchange', handleFullscreenChange);
-    };
-  }, []);
 
   const handleVideoDimensions = () => {
     const video = videoRef.current;
@@ -110,16 +96,6 @@ export function LiveViewStage({
     a.href = url;
     a.download = `dong-snapshot-${Date.now()}.png`;
     a.click();
-  };
-
-  const handleFullscreen = () => {
-    const el = stageRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void el.requestFullscreen();
-    }
   };
 
   const handleHoldToTalkStart = () => {
@@ -175,19 +151,9 @@ export function LiveViewStage({
       )}
 
       {/* Portrait Hero Viewport */}
-      <div
-        ref={stageRef}
-        className={`relative flex flex-col overflow-hidden bg-[#090a0d] shadow-2xl ${
-          isFullscreen
-            ? 'h-screen w-screen rounded-none border-0'
-            : 'rounded-3xl border border-zinc-800/90'
-        }`}>
+      <div className="relative flex flex-col overflow-hidden rounded-3xl border border-zinc-800/90 bg-[#090a0d] shadow-2xl">
         <div
-          className={`relative w-full overflow-hidden bg-black ${
-            isFullscreen
-              ? 'min-h-0 flex-1'
-              : `${viewportAspectClass} max-h-[72dvh] lg:aspect-auto lg:h-[min(70dvh,660px)]`
-          }`}>
+          className={`relative w-full overflow-hidden bg-black ${viewportAspectClass} max-h-[72dvh] lg:aspect-auto lg:h-[min(70dvh,660px)]`}>
           <video
             ref={videoRef}
             autoPlay
@@ -236,17 +202,6 @@ export function LiveViewStage({
                   }>
                   <Scaling className="h-3.5 w-3.5 text-[#D4FF00]" />
                   <span>{videoFit === 'contain' ? 'Fit' : 'Fill'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleFullscreen}
-                  className="rounded-full border border-white/10 bg-black/70 p-2 text-zinc-300 backdrop-blur transition hover:text-white"
-                  title={isFullscreen ? 'Exit fullscreen' : 'Toggle fullscreen'}>
-                  {isFullscreen ? (
-                    <Minimize2 className="h-4 w-4" />
-                  ) : (
-                    <Maximize2 className="h-4 w-4" />
-                  )}
                 </button>
               </div>
             )}
@@ -306,10 +261,7 @@ export function LiveViewStage({
 
         {/* Bottom Tactile Control Deck */}
         <div className="shrink-0 border-t border-zinc-800/80 bg-[#0d0e13] px-3.5 py-3 sm:px-4">
-          <div
-            className={`flex flex-col gap-2.5 ${
-              isFullscreen ? 'mx-auto w-full max-w-2xl' : ''
-            }`}>
+          <div className="flex flex-col gap-2.5">
             {/* Primary Intercom Row */}
             <div className="flex items-center gap-2">
               {/* Listen Speaker Toggle */}
