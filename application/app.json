@@ -9,7 +9,6 @@
     "userInterfaceStyle": "dark",
     "backgroundColor": "#050505",
     "ios": {
-      "icon": "./assets/expo.icon",
       "bitcode": false
     },
     "android": {
@@ -46,7 +45,7 @@
         {
           "backgroundColor": "#050505",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 160
         }
       ],
       "@config-plugins/react-native-webrtc",
