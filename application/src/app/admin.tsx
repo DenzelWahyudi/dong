@@ -2,23 +2,28 @@ import { useAudioPlayer } from 'expo-audio';
 import { Image } from 'expo-image';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AppState,
   BackHandler,
+  Keyboard,
+  type KeyboardEvent,
+  type LayoutChangeEvent,
   Modal,
   Platform,
   Pressable,
   ScrollView,
+  type ScrollViewInstance,
   Share,
   StyleSheet,
   Switch,
   Text,
   TextInput,
+  type TextInputProps,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { QrCodeSvg } from '@/components/QrCodeSvg';
 import { useDoorbellState } from '@/hooks/useDoorbellState';
@@ -99,8 +104,20 @@ function ClipPlayerModal({
   );
 }
 
+function SettingsTextInput({ style, onFocus, ...props }: TextInputProps) {
+  return (
+    <TextInput
+      placeholderTextColor="#575D6B"
+      style={[styles.input, style]}
+      onFocus={onFocus}
+      {...props}
+    />
+  );
+}
+
 export default function AdminConsoleScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const state = useDoorbellState();
   const chimePlayer = useAudioPlayer(CHIME_SOUND);
 
@@ -110,6 +127,153 @@ export default function AdminConsoleScreen() {
   const [overrides, setOverrides] = useState<Partial<DoorbellSettings>>({});
   const [saving, setSaving] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+
+  const scrollViewRef = useRef<ScrollViewInstance>(null);
+  const scrollOffsetYRef = useRef(0);
+  const outerBaselineHeightRef = useRef(0);
+  const outerCurrentHeightRef = useRef(0);
+  const rawKeyboardHeightRef = useRef(0);
+  const keyboardVisibleRef = useRef(false);
+  const pendingScrollRef = useRef(false);
+  const fallbackScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const insetsBottomRef = useRef(insets.bottom);
+
+  useEffect(() => {
+    insetsBottomRef.current = insets.bottom;
+  }, [insets.bottom]);
+
+  const computeKeyboardInset = useCallback((rawKeyboardHeight: number) => {
+    // In Android edge-to-edge / fullscreen mode, adjustResize does not shrink
+    // the root view, whereas legacy non-edge-to-edge devices may resize it.
+    const osResizedBy =
+      Platform.OS === 'android' &&
+      outerBaselineHeightRef.current > 0 &&
+      outerCurrentHeightRef.current > 0
+        ? Math.max(0, outerBaselineHeightRef.current - outerCurrentHeightRef.current)
+        : 0;
+
+    return Platform.OS === 'ios'
+      ? Math.max(0, rawKeyboardHeight - insetsBottomRef.current)
+      : Math.max(0, rawKeyboardHeight - osResizedBy);
+  }, []);
+
+  const clearFallbackScrollTimer = useCallback(() => {
+    if (fallbackScrollTimerRef.current) {
+      clearTimeout(fallbackScrollTimerRef.current);
+      fallbackScrollTimerRef.current = null;
+    }
+  }, []);
+
+  const scrollFocusedInputIntoView = useCallback(() => {
+    const scrollView = scrollViewRef.current;
+    const focusedInput = TextInput.State.currentlyFocusedInput();
+    if (!scrollView || !focusedInput) return;
+
+    scrollView.measureInWindow((_sx, scrollTop, _sw, scrollHeight) => {
+      if (scrollHeight <= 0) return;
+      focusedInput.measureInWindow((_ix, inputTop, _iw, inputHeight) => {
+        if (inputHeight <= 0) return;
+
+        const bottomMargin = scrollHeight > 80 ? 24 : 8;
+        const topMargin = scrollHeight > 80 ? 16 : 4;
+        const visibleBottom = scrollTop + scrollHeight - bottomMargin;
+        const visibleTop = scrollTop + topMargin;
+        const inputBottom = inputTop + inputHeight;
+
+        if (inputBottom > visibleBottom) {
+          scrollView.scrollTo({
+            y: Math.max(0, scrollOffsetYRef.current + (inputBottom - visibleBottom)),
+            animated: true,
+          });
+        } else if (inputTop < visibleTop) {
+          scrollView.scrollTo({
+            y: Math.max(0, scrollOffsetYRef.current - (visibleTop - inputTop)),
+            animated: true,
+          });
+        }
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const onKeyboardShow = (event: KeyboardEvent) => {
+      keyboardVisibleRef.current = true;
+      rawKeyboardHeightRef.current = event.endCoordinates.height;
+      setKeyboardInset(computeKeyboardInset(event.endCoordinates.height));
+
+      if (TextInput.State.currentlyFocusedInput()) {
+        pendingScrollRef.current = true;
+        clearFallbackScrollTimer();
+        // Fallback in case the ScrollView height did not change (e.g., already shrunk).
+        fallbackScrollTimerRef.current = setTimeout(() => {
+          fallbackScrollTimerRef.current = null;
+          if (pendingScrollRef.current) {
+            pendingScrollRef.current = false;
+            scrollFocusedInputIntoView();
+          }
+        }, 100);
+      }
+    };
+
+    const onKeyboardHide = () => {
+      keyboardVisibleRef.current = false;
+      rawKeyboardHeightRef.current = 0;
+      pendingScrollRef.current = false;
+      clearFallbackScrollTimer();
+      setKeyboardInset(0);
+      if (outerCurrentHeightRef.current > 0) {
+        outerBaselineHeightRef.current = outerCurrentHeightRef.current;
+      }
+    };
+
+    const showSub = Keyboard.addListener(showEvent, onKeyboardShow);
+    const hideSub = Keyboard.addListener(hideEvent, onKeyboardHide);
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+      clearFallbackScrollTimer();
+    };
+  }, [clearFallbackScrollTimer, computeKeyboardInset, scrollFocusedInputIntoView]);
+
+  const handleOuterLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const height = event.nativeEvent.layout.height;
+      outerCurrentHeightRef.current = height;
+      if (!keyboardVisibleRef.current) {
+        outerBaselineHeightRef.current = height;
+      } else if (Platform.OS === 'android') {
+        setKeyboardInset(computeKeyboardInset(rawKeyboardHeightRef.current));
+      }
+    },
+    [computeKeyboardInset],
+  );
+
+  const handleScrollLayout = useCallback(() => {
+    if (!pendingScrollRef.current || !keyboardVisibleRef.current) return;
+    pendingScrollRef.current = false;
+    clearFallbackScrollTimer();
+    requestAnimationFrame(() => {
+      scrollFocusedInputIntoView();
+    });
+  }, [clearFallbackScrollTimer, scrollFocusedInputIntoView]);
+
+  const handleInputFocus = useCallback(() => {
+    pendingScrollRef.current = true;
+    if (keyboardVisibleRef.current) {
+      requestAnimationFrame(() => {
+        if (pendingScrollRef.current) {
+          pendingScrollRef.current = false;
+          clearFallbackScrollTimer();
+          scrollFocusedInputIntoView();
+        }
+      });
+    }
+  }, [clearFallbackScrollTimer, scrollFocusedInputIntoView]);
 
   const draft = useMemo<DoorbellSettings>(
     () => ({ ...state.settings, ...overrides }),
@@ -146,6 +310,7 @@ export default function AdminConsoleScreen() {
   }, []);
 
   const handleBackToDoorbell = useCallback(() => {
+    Keyboard.dismiss();
     doorbellController.scheduleIdleBlackout();
     if (router.canGoBack()) {
       router.back();
@@ -285,55 +450,68 @@ export default function AdminConsoleScreen() {
   };
 
   return (
-    <SafeAreaView style={styles.root}>
-      {/* Top Admin Header */}
-      <View style={styles.header}>
-        <Pressable onPress={handleBackToDoorbell} style={styles.pillBtn}>
-          <Text style={styles.pillBtnText}>← Doorbell</Text>
-        </Pressable>
-        <Text style={styles.headerTag}>[ DONG ADMIN ]</Text>
-        <Pressable
-          onPress={handleSaveSettings}
-          disabled={saving}
-          style={[styles.pillBtn, styles.accentPill]}>
-          <Text style={styles.accentPillText}>{saving ? 'Saving…' : 'Save'}</Text>
-        </Pressable>
-      </View>
-
-      {/* Navigation Tabs */}
-      <View style={styles.tabsRow}>
-        {(
-          [
-            { key: 'overview', label: 'Overview' },
-            { key: 'settings', label: 'Rules & Setup' },
-            { key: 'clips', label: `Clips (${state.clips.length})` },
-          ] as const
-        ).map((item) => (
-          <Pressable
-            key={item.key}
-            onPress={() => setTab(item.key)}
-            style={[styles.tabBtn, tab === item.key && styles.tabBtnActive]}>
-            <Text
-              style={[
-                styles.tabBtnText,
-                tab === item.key && styles.tabBtnTextActive,
-              ]}>
-              {item.label}
-            </Text>
+    <View style={styles.root} onLayout={handleOuterLayout}>
+      <SafeAreaView style={styles.safeArea}>
+        {/* Top Admin Header */}
+        <View style={styles.header}>
+          <Pressable onPress={handleBackToDoorbell} style={styles.pillBtn}>
+            <Text style={styles.pillBtnText}>← Doorbell</Text>
           </Pressable>
-        ))}
-      </View>
-
-      {statusBanner && (
-        <View style={styles.banner}>
-          <Text style={styles.bannerText}>{statusBanner}</Text>
+          <Text style={styles.headerTag}>[ DONG ADMIN ]</Text>
+          <Pressable
+            onPress={handleSaveSettings}
+            disabled={saving}
+            style={[styles.pillBtn, styles.accentPill]}>
+            <Text style={styles.accentPillText}>{saving ? 'Saving…' : 'Save'}</Text>
+          </Pressable>
         </View>
-      )}
 
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        keyboardShouldPersistTaps="handled">
+        {/* Navigation Tabs */}
+        <View style={styles.tabsRow}>
+          {(
+            [
+              { key: 'overview', label: 'Overview' },
+              { key: 'settings', label: 'Rules & Setup' },
+              { key: 'clips', label: `Clips (${state.clips.length})` },
+            ] as const
+          ).map((item) => (
+            <Pressable
+              key={item.key}
+              onPress={() => {
+                if (item.key !== 'settings') {
+                  Keyboard.dismiss();
+                }
+                setTab(item.key);
+              }}
+              style={[styles.tabBtn, tab === item.key && styles.tabBtnActive]}>
+              <Text
+                style={[
+                  styles.tabBtnText,
+                  tab === item.key && styles.tabBtnTextActive,
+                ]}>
+                {item.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+
+        {statusBanner && (
+          <View style={styles.banner}>
+            <Text style={styles.bannerText}>{statusBanner}</Text>
+          </View>
+        )}
+
+        <View style={[styles.scrollWrap, { paddingBottom: keyboardInset }]}>
+          <ScrollView
+            ref={scrollViewRef}
+            style={styles.scroll}
+            contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            onLayout={handleScrollLayout}
+            onScroll={(e) => {
+              scrollOffsetYRef.current = e.nativeEvent.contentOffset.y;
+            }}
+            scrollEventThrottle={16}>
         {tab === 'overview' && (
           <View style={styles.stack}>
             {/* Telemetry Grid */}
@@ -704,101 +882,94 @@ export default function AdminConsoleScreen() {
             <View style={styles.sectionCard}>
               <Text style={styles.cardLabel}>[ NTFY.SH & WEBSITE LINK ]</Text>
               <Text style={styles.inputLabel}>Doorbell Label</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.doorbellName}
                 onChangeText={(t) => setDraft((p) => ({ ...p, doorbellName: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 placeholder="Front Door"
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>Vercel Website URL</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.websiteUrl}
                 onChangeText={(t) => setDraft((p) => ({ ...p, websiteUrl: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 placeholder="https://your-site.vercel.app"
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>ntfy Server URL</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.ntfyServerUrl}
                 onChangeText={(t) => setDraft((p) => ({ ...p, ntfyServerUrl: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 placeholder="https://ntfy.sh"
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>ntfy Topic</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.ntfyTopic}
                 onChangeText={(t) => setDraft((p) => ({ ...p, ntfyTopic: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 placeholder="dong-alerts-..."
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>ntfy Bearer Token (Optional)</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.ntfyToken}
                 onChangeText={(t) => setDraft((p) => ({ ...p, ntfyToken: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 secureTextEntry
                 placeholder="tk_..."
-                placeholderTextColor="#575D6B"
               />
             </View>
 
             <View style={styles.sectionCard}>
               <Text style={styles.cardLabel}>[ SIGNALING, TURN & ADMIN PIN ]</Text>
               <Text style={styles.inputLabel}>MQTT WSS Broker URL</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.brokerUrl}
                 onChangeText={(t) => setDraft((p) => ({ ...p, brokerUrl: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 placeholder="wss://broker.emqx.io:8084/mqtt"
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>TURN Server URL (Optional)</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.turnServerUrl}
                 onChangeText={(t) => setDraft((p) => ({ ...p, turnServerUrl: t }))}
-                style={styles.input}
+                onFocus={handleInputFocus}
                 autoCapitalize="none"
                 placeholder="turn:relay.example.com:3478"
-                placeholderTextColor="#575D6B"
               />
 
               <Text style={styles.inputLabel}>TURN Username / Credential</Text>
               <View style={styles.twoCol}>
-                <TextInput
+                <SettingsTextInput
                   value={draft.turnUsername}
                   onChangeText={(t) => setDraft((p) => ({ ...p, turnUsername: t }))}
-                  style={[styles.input, styles.flexOne]}
+                  onFocus={handleInputFocus}
+                  style={styles.flexOne}
                   autoCapitalize="none"
                   placeholder="username"
-                  placeholderTextColor="#575D6B"
                 />
-                <TextInput
+                <SettingsTextInput
                   value={draft.turnCredential}
                   onChangeText={(t) => setDraft((p) => ({ ...p, turnCredential: t }))}
-                  style={[styles.input, styles.flexOne]}
+                  onFocus={handleInputFocus}
+                  style={styles.flexOne}
                   autoCapitalize="none"
                   secureTextEntry
                   placeholder="credential"
-                  placeholderTextColor="#575D6B"
                 />
               </View>
 
               <Text style={styles.inputLabel}>Phone Admin PIN (4-8 digits)</Text>
-              <TextInput
+              <SettingsTextInput
                 value={draft.adminPin}
                 onChangeText={(t) =>
                   setDraft((p) => ({
@@ -806,10 +977,9 @@ export default function AdminConsoleScreen() {
                     adminPin: t.replace(/[^0-9]/g, '').slice(0, 8),
                   }))
                 }
+                onFocus={handleInputFocus}
                 keyboardType="number-pad"
-                style={styles.input}
                 placeholder="1234"
-                placeholderTextColor="#575D6B"
               />
             </View>
           </View>
@@ -886,10 +1056,12 @@ export default function AdminConsoleScreen() {
             )}
           </View>
         )}
-      </ScrollView>
+          </ScrollView>
+        </View>
 
-      <ClipPlayerModal clip={activeClip} onClose={() => setActiveClip(null)} />
-    </SafeAreaView>
+        <ClipPlayerModal clip={activeClip} onClose={() => setActiveClip(null)} />
+      </SafeAreaView>
+    </View>
   );
 }
 
@@ -897,6 +1069,12 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: '#050505',
+  },
+  safeArea: {
+    flex: 1,
+  },
+  scrollWrap: {
+    flex: 1,
   },
   header: {
     flexDirection: 'row',
