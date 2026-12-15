@@ -31,10 +31,10 @@ import { generateRandomHex } from '@/services/crypto';
 import { doorbellController } from '@/services/doorbellController';
 import { sendDoorbellNtfyAlert } from '@/services/ntfy';
 import {
+  DEFAULT_MAX_STORAGE_MB,
   STORAGE_LIMIT_OPTIONS_MB,
   getClipMp4File,
   getClipThumbnailFile,
-  normalizeMaxStorageMb,
 } from '@/services/storage';
 import type {
   ClipMetadata,
@@ -376,7 +376,7 @@ export default function AdminConsoleScreen() {
         ringCooldownSec: Math.max(5, Number(draft.ringCooldownSec) || 15),
         ringRecordDurationSec: Math.max(10, Number(draft.ringRecordDurationSec) || 45),
         motionClipDurationSec: Math.max(10, Number(draft.motionClipDurationSec) || 20),
-        maxStorageMb: normalizeMaxStorageMb(draft.maxStorageMb),
+        maxStorageMb: Math.max(128, Number(draft.maxStorageMb) || DEFAULT_MAX_STORAGE_MB),
         idleTimeoutSec: Math.max(8, Number(draft.idleTimeoutSec) || 20),
       });
       setOverrides({});

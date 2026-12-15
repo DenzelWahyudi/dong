@@ -23,7 +23,6 @@ import {
   getClipThumbnailBase64,
   loadClipsIndex,
   loadSettings,
-  normalizeMaxStorageMb,
   saveSettings,
   streamClipFileChunks,
 } from '@/services/storage';
@@ -228,21 +227,17 @@ class DoorbellController {
   }
 
   async updateSettings(next: DoorbellSettings): Promise<void> {
-    const normalizedNext: DoorbellSettings = {
-      ...next,
-      maxStorageMb: normalizeMaxStorageMb(next.maxStorageMb),
-    };
     const prevBroker = this.state.settings.brokerUrl;
     const prevId = this.state.settings.doorbellId;
     const prevSecret = this.state.settings.pairingSecret;
     const prevKioskLock = this.state.settings.kioskLockEnabled;
 
-    await saveSettings(normalizedNext);
-    const clips = await enforceStorageQuota(normalizedNext.maxStorageMb);
+    await saveSettings(next);
+    const clips = await enforceStorageQuota(next.maxStorageMb);
     this.patchState({
-      settings: normalizedNext,
+      settings: next,
       clips,
-      kioskTemporarilyUnlocked: normalizedNext.kioskLockEnabled
+      kioskTemporarilyUnlocked: next.kioskLockEnabled
         ? prevKioskLock
           ? this.state.kioskTemporarilyUnlocked
           : false
@@ -250,16 +245,16 @@ class DoorbellController {
     });
 
     const signalingChanged =
-      prevBroker !== normalizedNext.brokerUrl ||
-      prevId !== normalizedNext.doorbellId ||
-      prevSecret !== normalizedNext.pairingSecret;
+      prevBroker !== next.brokerUrl ||
+      prevId !== next.doorbellId ||
+      prevSecret !== next.pairingSecret;
 
     if (signalingChanged) {
-      await this.signaling.connect(normalizedNext);
+      await this.signaling.connect(next);
     }
 
     await this.syncCameraAndMotion();
-    await this.syncKioskMode(normalizedNext.kioskLockEnabled && !prevKioskLock);
+    await this.syncKioskMode(next.kioskLockEnabled && !prevKioskLock);
     this.scheduleIdleBlackout();
     await this.publishPresenceNow();
   }

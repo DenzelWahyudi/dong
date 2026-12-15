@@ -66,12 +66,9 @@ function SettingsDialogContent({
   const [motionSensitivity, setMotionSensitivity] = useState(
     remoteSettings?.motionSensitivity ?? 62,
   );
-  const [maxStorageMb, setMaxStorageMb] = useState(() => {
-    const initial = remoteSettings?.maxStorageMb;
-    return initial !== undefined && initial >= DEFAULT_MAX_STORAGE_MB
-      ? initial
-      : DEFAULT_MAX_STORAGE_MB;
-  });
+  const [maxStorageMb, setMaxStorageMb] = useState(
+    remoteSettings?.maxStorageMb ?? DEFAULT_MAX_STORAGE_MB,
+  );
   const [screenIdleMode, setScreenIdleMode] = useState<ScreenIdleMode>(
     remoteSettings?.screenIdleMode ?? 'blackout_motion',
   );
