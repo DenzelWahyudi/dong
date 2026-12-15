@@ -30,7 +30,12 @@ import { useDoorbellState } from '@/hooks/useDoorbellState';
 import { generateRandomHex } from '@/services/crypto';
 import { doorbellController } from '@/services/doorbellController';
 import { sendDoorbellNtfyAlert } from '@/services/ntfy';
-import { getClipMp4File, getClipThumbnailFile } from '@/services/storage';
+import {
+  STORAGE_LIMIT_OPTIONS_MB,
+  getClipMp4File,
+  getClipThumbnailFile,
+  normalizeMaxStorageMb,
+} from '@/services/storage';
 import type {
   ClipMetadata,
   DoorbellSettings,
@@ -56,6 +61,14 @@ function formatDuration(ms: number): string {
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+}
+
+function formatStorageLimit(maxStorageMb: number): string {
+  if (maxStorageMb >= 1024) {
+    const gb = maxStorageMb / 1024;
+    return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+  }
+  return `${maxStorageMb} MB`;
 }
 
 function ClipPlayerModal({
@@ -363,7 +376,7 @@ export default function AdminConsoleScreen() {
         ringCooldownSec: Math.max(5, Number(draft.ringCooldownSec) || 15),
         ringRecordDurationSec: Math.max(10, Number(draft.ringRecordDurationSec) || 45),
         motionClipDurationSec: Math.max(10, Number(draft.motionClipDurationSec) || 20),
-        maxStorageMb: Math.max(128, Number(draft.maxStorageMb) || 1024),
+        maxStorageMb: normalizeMaxStorageMb(draft.maxStorageMb),
         idleTimeoutSec: Math.max(8, Number(draft.idleTimeoutSec) || 20),
       });
       setOverrides({});
@@ -543,7 +556,7 @@ export default function AdminConsoleScreen() {
                   {formatBytes(state.telemetry.recordingsBytes)}
                 </Text>
                 <Text style={styles.cardMeta}>
-                  Cap {state.settings.maxStorageMb} MB · {state.clips.length} clips
+                  Cap {formatStorageLimit(state.settings.maxStorageMb)} · {state.clips.length} clips
                 </Text>
               </View>
 
@@ -756,7 +769,7 @@ export default function AdminConsoleScreen() {
 
               <Text style={styles.inputLabel}>Auto-Cleanup Storage Limit</Text>
               <View style={styles.chipRow}>
-                {[512, 1024, 2048, 4096].map((mb) => (
+                {STORAGE_LIMIT_OPTIONS_MB.map((mb) => (
                   <Pressable
                     key={mb}
                     onPress={() => setDraft((p) => ({ ...p, maxStorageMb: mb }))}
@@ -769,7 +782,7 @@ export default function AdminConsoleScreen() {
                         styles.choiceChipText,
                         draft.maxStorageMb === mb && styles.choiceChipTextActive,
                       ]}>
-                      {mb >= 1024 ? `${mb / 1024} GB` : `${mb} MB`}
+                      {formatStorageLimit(mb)}
                     </Text>
                   </Pressable>
                 ))}

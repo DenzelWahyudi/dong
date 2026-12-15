@@ -19,6 +19,9 @@ interface SettingsModalProps {
 
 type ModalTab = 'rules' | 'pairing';
 
+const STORAGE_LIMIT_OPTIONS_MB = [4096, 32768, 65536, 131072] as const;
+const DEFAULT_MAX_STORAGE_MB = 4096;
+
 export function SettingsModal(props: SettingsModalProps) {
   if (!props.open) return null;
   return (
@@ -63,9 +66,12 @@ function SettingsDialogContent({
   const [motionSensitivity, setMotionSensitivity] = useState(
     remoteSettings?.motionSensitivity ?? 62,
   );
-  const [maxStorageMb, setMaxStorageMb] = useState(
-    remoteSettings?.maxStorageMb ?? 1024,
-  );
+  const [maxStorageMb, setMaxStorageMb] = useState(() => {
+    const initial = remoteSettings?.maxStorageMb;
+    return initial !== undefined && initial >= DEFAULT_MAX_STORAGE_MB
+      ? initial
+      : DEFAULT_MAX_STORAGE_MB;
+  });
   const [screenIdleMode, setScreenIdleMode] = useState<ScreenIdleMode>(
     remoteSettings?.screenIdleMode ?? 'blackout_motion',
   );
@@ -285,7 +291,7 @@ function SettingsDialogContent({
                         Auto-Cleanup Storage Limit
                       </label>
                       <div className="flex flex-wrap gap-1.5">
-                        {[512, 1024, 2048, 4096].map((mb) => (
+                        {STORAGE_LIMIT_OPTIONS_MB.map((mb) => (
                           <button
                             key={mb}
                             type="button"

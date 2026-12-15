@@ -15,6 +15,7 @@ import { generateRandomHex } from '@/services/crypto';
 import { sendDoorbellNtfyAlert } from '@/services/ntfy';
 import { DoorbellSignalingClient } from '@/services/signaling';
 import {
+  DEFAULT_MAX_STORAGE_MB,
   allocateClipPaths,
   appendClip,
   deleteClipById,
@@ -22,6 +23,7 @@ import {
   getClipThumbnailBase64,
   loadClipsIndex,
   loadSettings,
+  normalizeMaxStorageMb,
   saveSettings,
   streamClipFileChunks,
 } from '@/services/storage';
@@ -117,7 +119,7 @@ class DoorbellController {
       motionLoopEnabled: false,
       motionClipDurationSec: 20,
       motionSensitivity: 62,
-      maxStorageMb: 1024,
+      maxStorageMb: DEFAULT_MAX_STORAGE_MB,
       screenIdleMode: 'blackout_motion',
       idleTimeoutSec: 20,
       alwaysWarmCamera: true,
@@ -226,17 +228,21 @@ class DoorbellController {
   }
 
   async updateSettings(next: DoorbellSettings): Promise<void> {
+    const normalizedNext: DoorbellSettings = {
+      ...next,
+      maxStorageMb: normalizeMaxStorageMb(next.maxStorageMb),
+    };
     const prevBroker = this.state.settings.brokerUrl;
     const prevId = this.state.settings.doorbellId;
     const prevSecret = this.state.settings.pairingSecret;
     const prevKioskLock = this.state.settings.kioskLockEnabled;
 
-    await saveSettings(next);
-    const clips = await enforceStorageQuota(next.maxStorageMb);
+    await saveSettings(normalizedNext);
+    const clips = await enforceStorageQuota(normalizedNext.maxStorageMb);
     this.patchState({
-      settings: next,
+      settings: normalizedNext,
       clips,
-      kioskTemporarilyUnlocked: next.kioskLockEnabled
+      kioskTemporarilyUnlocked: normalizedNext.kioskLockEnabled
         ? prevKioskLock
           ? this.state.kioskTemporarilyUnlocked
           : false
@@ -244,16 +250,16 @@ class DoorbellController {
     });
 
     const signalingChanged =
-      prevBroker !== next.brokerUrl ||
-      prevId !== next.doorbellId ||
-      prevSecret !== next.pairingSecret;
+      prevBroker !== normalizedNext.brokerUrl ||
+      prevId !== normalizedNext.doorbellId ||
+      prevSecret !== normalizedNext.pairingSecret;
 
     if (signalingChanged) {
-      await this.signaling.connect(next);
+      await this.signaling.connect(normalizedNext);
     }
 
     await this.syncCameraAndMotion();
-    await this.syncKioskMode(next.kioskLockEnabled && !prevKioskLock);
+    await this.syncKioskMode(normalizedNext.kioskLockEnabled && !prevKioskLock);
     this.scheduleIdleBlackout();
     await this.publishPresenceNow();
   }

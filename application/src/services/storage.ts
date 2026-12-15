@@ -2,6 +2,20 @@ import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import { generateRandomHex } from '@/services/crypto';
 import type { ClipMetadata, DoorbellSettings } from '@/types/doorbell';
 
+export const STORAGE_LIMIT_OPTIONS_MB = [4096, 32768, 65536, 131072] as const;
+export const DEFAULT_MAX_STORAGE_MB = 4096;
+
+/**
+ * Migrates legacy (< 4 GB) or invalid storage caps to the 4 GB default.
+ */
+export function normalizeMaxStorageMb(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num < DEFAULT_MAX_STORAGE_MB) {
+    return DEFAULT_MAX_STORAGE_MB;
+  }
+  return num;
+}
+
 const DONG_DIR = new Directory(Paths.document, 'dong');
 const RECORDINGS_DIR = new Directory(DONG_DIR, 'recordings');
 const SETTINGS_FILE = new File(DONG_DIR, 'settings.json');
@@ -38,7 +52,7 @@ function buildDefaultSettings(): DoorbellSettings {
     motionLoopEnabled: false,
     motionClipDurationSec: 20,
     motionSensitivity: 62,
-    maxStorageMb: 1024,
+    maxStorageMb: DEFAULT_MAX_STORAGE_MB,
     screenIdleMode: 'blackout_motion',
     idleTimeoutSec: 20,
     alwaysWarmCamera: true,
@@ -61,14 +75,20 @@ export async function loadSettings(): Promise<DoorbellSettings> {
     const raw = await SETTINGS_FILE.text();
     const parsed = JSON.parse(raw) as Partial<DoorbellSettings>;
     const defaults = buildDefaultSettings();
-    return {
+    const migratedMaxStorageMb = normalizeMaxStorageMb(parsed.maxStorageMb);
+    const merged: DoorbellSettings = {
       ...defaults,
       ...parsed,
       doorbellId: parsed.doorbellId || defaults.doorbellId,
       pairingSecret: parsed.pairingSecret || defaults.pairingSecret,
       ntfyTopic: parsed.ntfyTopic || defaults.ntfyTopic,
+      maxStorageMb: migratedMaxStorageMb,
       kioskLockEnabled: parsed.kioskLockEnabled ?? defaults.kioskLockEnabled,
     };
+    if (parsed.maxStorageMb !== migratedMaxStorageMb) {
+      await saveSettings(merged);
+    }
+    return merged;
   } catch {
     const defaults = buildDefaultSettings();
     await saveSettings(defaults);
