@@ -7,11 +7,11 @@ const RECORDINGS_DIR = new Directory(DONG_DIR, 'recordings');
 const SETTINGS_FILE = new File(DONG_DIR, 'settings.json');
 const CLIPS_INDEX_FILE = new File(DONG_DIR, 'clips.json');
 
-export function uriToNativePath(uri: string): string {
+function uriToNativePath(uri: string): string {
   return decodeURI(uri.replace(/^file:\/\//, ''));
 }
 
-export function ensureDirectories(): void {
+function ensureDirectories(): void {
   if (!DONG_DIR.exists) {
     DONG_DIR.create({ intermediates: true, idempotent: true });
   }
@@ -138,7 +138,7 @@ export async function loadClipsIndex(): Promise<ClipMetadata[]> {
   }
 }
 
-export async function saveClipsIndex(clips: ClipMetadata[]): Promise<void> {
+async function saveClipsIndex(clips: ClipMetadata[]): Promise<void> {
   ensureDirectories();
   if (!CLIPS_INDEX_FILE.exists) {
     CLIPS_INDEX_FILE.create({ intermediates: true, overwrite: true });

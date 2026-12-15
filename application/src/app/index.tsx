@@ -149,7 +149,7 @@ export default function DoorbellKioskScreen() {
   };
 
   const handleWake = () => {
-    void doorbellController.wakeScreen('tap');
+    void doorbellController.wakeScreen();
   };
 
   const handleOpenAdmin = () => {
@@ -276,9 +276,7 @@ export default function DoorbellKioskScreen() {
               ]}
               accessibilityRole="button"
               accessibilityLabel="Ring doorbell">
-              <BellGlyph
-                color={isActiveCallOrRing ? '#050505' : '#050505'}
-              />
+              <BellGlyph />
               <Text style={styles.ringLabel}>{statusMeta.buttonLabel}</Text>
             </Pressable>
           </View>

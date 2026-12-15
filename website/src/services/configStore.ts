@@ -68,7 +68,7 @@ export function parsePairingInput(rawInput: string): ParsedPairingUrl {
 
 export function consumeLocationPairingParams(
   current: ViewerConfig,
-): { nextConfig: ViewerConfig; changed: boolean; wantsLiveView: boolean } {
+): { nextConfig: ViewerConfig; wantsLiveView: boolean } {
   const parsed = parsePairingInput(window.location.search);
   let changed = false;
   const nextConfig = { ...current };
@@ -101,7 +101,6 @@ export function consumeLocationPairingParams(
 
   return {
     nextConfig,
-    changed,
     wantsLiveView: parsed.wantsLiveView,
   };
 }

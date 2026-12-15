@@ -104,12 +104,11 @@ function ClipPlayerModal({
   );
 }
 
-function SettingsTextInput({ style, onFocus, ...props }: TextInputProps) {
+function SettingsTextInput({ style, ...props }: TextInputProps) {
   return (
     <TextInput
       placeholderTextColor="#575D6B"
       style={[styles.input, style]}
-      onFocus={onFocus}
       {...props}
     />
   );

@@ -85,19 +85,6 @@ class DoorbellEngineModule : Module() {
       )
     }
 
-    Function("isRecording") {
-      return@Function DoorbellFrameCoordinator.isRecording()
-    }
-
-    AsyncFunction("captureSnapshot") { jpegPath: String ->
-      val future = DoorbellFrameCoordinator.requestSnapshot(jpegPath)
-      return@AsyncFunction try {
-        future.get(2500L, TimeUnit.MILLISECONDS)
-      } catch (_: Throwable) {
-        false
-      }
-    }
-
     AsyncFunction("getDeviceTelemetry") {
       val ctx = appContext.reactContext
       readTelemetry(ctx)

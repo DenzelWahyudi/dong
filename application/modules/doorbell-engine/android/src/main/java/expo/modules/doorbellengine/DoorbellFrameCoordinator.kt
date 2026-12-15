@@ -7,9 +7,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 object DoorbellFrameCoordinator {
   const val PROCESSOR_NAME = "dong_doorbell"
@@ -23,9 +21,6 @@ object DoorbellFrameCoordinator {
   private var attachedVideoTrack: VideoTrack? = null
   // Keeps WebRTC VideoBroadcaster.frame_wanted() true in standby so VideoSource does not drop frames before VideoEffectProcessor runs.
   private val keepAliveSink = VideoSink { _ -> }
-
-  private data class SnapshotRequest(val path: String, val future: CompletableFuture<Boolean>)
-  private val pendingSnapshot = AtomicReference<SnapshotRequest?>(null)
 
   fun registerProcessor() {
     if (registered.compareAndSet(false, true)) {
@@ -96,32 +91,8 @@ object DoorbellFrameCoordinator {
     return recorder.stop()
   }
 
-  fun isRecording(): Boolean = recorder.isRecording()
-
-  fun requestSnapshot(jpegPath: String): CompletableFuture<Boolean> {
-    val future = CompletableFuture<Boolean>()
-    val prev = pendingSnapshot.getAndSet(SnapshotRequest(jpegPath, future))
-    prev?.future?.complete(false)
-    return future
-  }
-
   private fun onFrame(frame: VideoFrame) {
     motionDetector?.processFrame(frame)
     recorder.submitVideoFrame(frame)
-
-    val snap = pendingSnapshot.getAndSet(null)
-    if (snap != null) {
-      val i420 = frame.buffer.toI420()
-      if (i420 != null) {
-        try {
-          val ok = DoorbellMp4Recorder.saveJpegThumbnail(i420, frame.rotation, snap.path)
-          snap.future.complete(ok)
-        } finally {
-          i420.release()
-        }
-      } else {
-        snap.future.complete(false)
-      }
-    }
   }
 }

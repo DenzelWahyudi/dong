@@ -37,8 +37,6 @@ interface NativeDoorbellEngineModule {
   setSpeakerphoneEnabled(enabled: boolean): void;
   startRecording(mp4Path: string, thumbnailPath: string, trigger: string): Promise<void>;
   stopRecording(): Promise<RecordingResult | null>;
-  isRecording(): boolean;
-  captureSnapshot(jpegPath: string): Promise<boolean>;
   getDeviceTelemetry(): Promise<DeviceTelemetry>;
   enterKioskMode(forcePrompt: boolean): Promise<KioskStatus>;
   exitKioskMode(): Promise<KioskStatus>;
@@ -97,17 +95,6 @@ export async function stopRecording(): Promise<RecordingResult | null> {
     return null;
   }
   return await NativeModule.stopRecording();
-}
-
-export function isRecording(): boolean {
-  return NativeModule?.isRecording() ?? false;
-}
-
-export async function captureSnapshot(jpegPath: string): Promise<boolean> {
-  if (!NativeModule) {
-    return false;
-  }
-  return await NativeModule.captureSnapshot(jpegPath);
 }
 
 export async function getDeviceTelemetry(): Promise<DeviceTelemetry> {

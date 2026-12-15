@@ -129,8 +129,6 @@ class DoorbellMp4Recorder {
   private var audioSampleRate = 48000
   private var audioChannels = 1
 
-  fun isRecording(): Boolean = active.get()
-
   fun start(mp4Path: String, thumbnailPath: String, trigger: String) {
     if (!active.compareAndSet(false, true)) {
       throw IllegalStateException("A recording is already in progress.")

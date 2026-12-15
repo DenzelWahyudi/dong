@@ -12,8 +12,8 @@ import type {
   SignalingEnvelope,
 } from '@/types/doorbell';
 
-export type SignalListener = (envelope: SignalingEnvelope) => void;
-export type ConnectionListener = (connected: boolean) => void;
+type SignalListener = (envelope: SignalingEnvelope) => void;
+type ConnectionListener = (connected: boolean) => void;
 
 export class DoorbellSignalingClient {
   private client: MqttClient | null = null;
@@ -30,10 +30,6 @@ export class DoorbellSignalingClient {
   ) {
     this.onSignal = onSignal;
     this.onConnectionChange = onConnectionChange;
-  }
-
-  isConnected(): boolean {
-    return this.connected;
   }
 
   async connect(settings: DoorbellSettings): Promise<void> {

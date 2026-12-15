@@ -47,7 +47,6 @@ export interface DoorbellRuntimeState {
   isBlackedOut: boolean;
   isRecording: boolean;
   recordingTrigger: RecordingTrigger | null;
-  homeownerSpeaking: boolean;
   cooldownRemainingSec: number;
   lastRingAt: number | null;
   lastMotionAt: number | null;
@@ -134,7 +133,6 @@ class DoorbellController {
     isBlackedOut: false,
     isRecording: false,
     recordingTrigger: null,
-    homeownerSpeaking: false,
     cooldownRemainingSec: 0,
     lastRingAt: null,
     lastMotionAt: null,
@@ -428,7 +426,7 @@ class DoorbellController {
     });
   }
 
-  async wakeScreen(reason: 'tap' | 'motion' | 'ring' | 'cctv' | 'admin'): Promise<void> {
+  async wakeScreen(): Promise<void> {
     if (this.state.isBlackedOut) {
       this.patchState({ isBlackedOut: false });
       try {
@@ -437,9 +435,7 @@ class DoorbellController {
         // Ignore on unsupported platforms
       }
     }
-    if (reason !== 'admin') {
-      this.scheduleIdleBlackout();
-    }
+    this.scheduleIdleBlackout();
   }
 
   setIdleBlackoutSuppressed(suppressed: boolean): void {
@@ -479,7 +475,7 @@ class DoorbellController {
     this.patchState({ lastMotionAt: ts });
 
     if (this.state.settings.screenIdleMode === 'blackout_motion' && !this.idleBlackoutSuppressed) {
-      await this.wakeScreen('motion');
+      await this.wakeScreen();
     }
 
     if (
@@ -503,7 +499,7 @@ class DoorbellController {
     }
 
     const now = Date.now();
-    await this.wakeScreen('ring');
+    await this.wakeScreen();
     this.cancelIdleBlackout();
 
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -795,7 +791,7 @@ class DoorbellController {
 
   private async startPeerSession(sessionId: string): Promise<void> {
     await this.closePeerSession();
-    await this.wakeScreen('cctv');
+    await this.wakeScreen();
     this.cancelIdleBlackout();
 
     this.currentSessionId = sessionId;
@@ -957,7 +953,6 @@ class DoorbellController {
         break;
       case 'speaker_state':
         this.patchState({
-          homeownerSpeaking: cmd.speaking,
           status: cmd.speaking ? 'homeowner_speaking' : 'live_connected',
         });
         break;
@@ -1088,7 +1083,6 @@ class DoorbellController {
 
     this.patchState({
       status: this.state.cooldownRemainingSec > 0 ? 'ringing' : 'standby',
-      homeownerSpeaking: false,
     });
 
     await this.syncCameraAndMotion();
