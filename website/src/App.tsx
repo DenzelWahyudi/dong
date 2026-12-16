@@ -131,6 +131,9 @@ export default function App() {
               snapshot={snapshot}
               onConnect={() => void dongViewer.connectLiveView()}
               onRefresh={() => dongViewer.refreshClips()}
+              onFilterChange={(filter) => dongViewer.setClipsFilter(filter)}
+              onLoadMore={() => dongViewer.loadMoreClips()}
+              onRequestThumbnails={(ids) => dongViewer.requestThumbnails(ids)}
               onSelectClip={(id) => dongViewer.requestClipStream(id)}
               onDeleteClip={(id) => dongViewer.deleteClip(id)}
             />

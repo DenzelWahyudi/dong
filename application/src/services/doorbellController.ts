@@ -17,7 +17,7 @@ import { DoorbellSignalingClient } from '@/services/signaling';
 import {
   DEFAULT_MAX_STORAGE_MB,
   allocateClipPaths,
-  appendClip,
+  appendClipAndEnforceQuota,
   deleteClipById,
   enforceStorageQuota,
   getClipThumbnailBase64,
@@ -27,6 +27,7 @@ import {
   streamClipFileChunks,
 } from '@/services/storage';
 import type {
+  ClipFilter,
   ClipMetadata,
   DataChannelCommand,
   DataChannelEvent,
@@ -63,6 +64,9 @@ type ChimeCallback = () => void;
 
 const CHUNK_SIZE_BYTES = 16 * 1024;
 const HIGH_WATERMARK_BYTES = 192 * 1024;
+const DEFAULT_CLIPS_PAGE_SIZE = 50;
+const THUMB_HIGH_WATERMARK_BYTES = 64 * 1024;
+const THUMB_CHUNK_CHAR_LIMIT = 48_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -88,6 +92,8 @@ class DoorbellController {
   private localStreamPromise: Promise<MediaStream> | null = null;
   private currentSessionId: string | null = null;
   private activeTransfers = new Map<string, boolean>();
+  private pendingThumbIds: string[] = [];
+  private thumbLoopRunning = false;
   private pendingRemoteIce: RTCIceCandidate[] = [];
 
   private motionSub: { remove: () => void } | null = null;
@@ -200,7 +206,7 @@ class DoorbellController {
     }
 
     const settings = await loadSettings();
-    const clips = await enforceStorageQuota(settings.maxStorageMb);
+    const { clips } = await enforceStorageQuota(settings.maxStorageMb);
 
     this.patchState({
       initialized: true,
@@ -233,7 +239,7 @@ class DoorbellController {
     const prevKioskLock = this.state.settings.kioskLockEnabled;
 
     await saveSettings(next);
-    const clips = await enforceStorageQuota(next.maxStorageMb);
+    const { clips, deletedIds } = await enforceStorageQuota(next.maxStorageMb);
     this.patchState({
       settings: next,
       clips,
@@ -243,6 +249,9 @@ class DoorbellController {
           : false
         : false,
     });
+    if (deletedIds.length > 0) {
+      this.sendDcEvent({ type: 'clips_removed', clipIds: deletedIds });
+    }
 
     const signalingChanged =
       prevBroker !== next.brokerUrl ||
@@ -653,24 +662,34 @@ class DoorbellController {
       sizeBytes: result.sizeBytes,
     };
 
-    await appendClip(metadata);
-    const updated = await enforceStorageQuota(this.state.settings.maxStorageMb);
+    const { clips: updated, deletedIds } = await appendClipAndEnforceQuota(
+      metadata,
+      this.state.settings.maxStorageMb,
+    );
     this.patchState({ clips: updated });
-    await this.refreshTelemetry();
     await this.publishPresenceNow();
-    void this.sendClipsList();
+    const survived = updated.some((c) => c.id === metadata.id);
+    if (survived) {
+      this.sendDcEvent({
+        type: 'clip_added',
+        clip: metadata,
+        ...(deletedIds.length > 0 ? { deletedIds } : {}),
+      });
+    } else if (deletedIds.length > 0) {
+      this.sendDcEvent({ type: 'clips_removed', clipIds: deletedIds });
+    }
     return metadata;
   }
 
   async deleteClip(clipId: string): Promise<void> {
     const next = await deleteClipById(clipId);
     this.patchState({ clips: next });
-    await this.refreshTelemetry();
     await this.publishPresenceNow();
+    this.sendDcEvent({ type: 'clip_deleted', clipId });
   }
 
   async refreshClips(): Promise<ClipMetadata[]> {
-    const next = await loadClipsIndex();
+    const next = await loadClipsIndex(true);
     this.patchState({ clips: next });
     await this.refreshTelemetry();
     return next;
@@ -913,16 +932,146 @@ class DoorbellController {
     });
   }
 
-  private async sendClipsList(): Promise<void> {
-    const clips = await loadClipsIndex();
-    this.patchState({ clips });
-    const withThumbs = await Promise.all(
-      clips.slice(0, 60).map(async (clip) => ({
-        ...clip,
-        thumbnailBase64: await getClipThumbnailBase64(clip),
-      })),
+  private async waitForDataChannelDrain(
+    highWatermark: number,
+    shouldContinue: () => boolean = () => true,
+  ): Promise<boolean> {
+    while (
+      shouldContinue() &&
+      this.dataChannel &&
+      this.dataChannel.readyState === 'open' &&
+      this.dataChannel.bufferedAmount > highWatermark
+    ) {
+      await sleep(25);
+    }
+    return Boolean(
+      shouldContinue() &&
+        this.dataChannel &&
+        this.dataChannel.readyState === 'open',
     );
-    this.sendDcEvent({ type: 'clips_list', clips: withThumbs });
+  }
+
+  private async sendClipsList(cmd?: {
+    syncId?: string;
+    trigger?: ClipFilter;
+    offset?: number;
+    limit?: number;
+  }): Promise<void> {
+    const clips = await loadClipsIndex(true);
+    this.patchState({ clips });
+
+    const trigger: ClipFilter = cmd?.trigger ?? 'all';
+    const offset = Math.max(0, cmd?.offset ?? 0);
+    const limit = Math.min(100, Math.max(1, cmd?.limit ?? DEFAULT_CLIPS_PAGE_SIZE));
+
+    const matching =
+      trigger === 'all' ? clips : clips.filter((clip) => clip.trigger === trigger);
+    const page = matching.slice(offset, offset + limit);
+
+    this.sendDcEvent({
+      type: 'clips_list',
+      syncId: cmd?.syncId,
+      trigger,
+      offset,
+      totalCount: matching.length,
+      hasMore: offset + page.length < matching.length,
+      clips: page,
+    });
+  }
+
+  private queueThumbnailRequests(clipIds: string[]): void {
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const id of clipIds) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        unique.push(id);
+      }
+      if (unique.length >= 30) break;
+    }
+    this.pendingThumbIds = unique;
+    if (!this.thumbLoopRunning) {
+      void this.processThumbnailQueue();
+    }
+  }
+
+  private async processThumbnailQueue(): Promise<void> {
+    this.thumbLoopRunning = true;
+    try {
+      while (this.pendingThumbIds.length > 0) {
+        if (!this.dataChannel || this.dataChannel.readyState !== 'open') {
+          this.pendingThumbIds = [];
+          break;
+        }
+
+        while (this.activeTransfers.size > 0) {
+          if (!this.dataChannel || this.dataChannel.readyState !== 'open') {
+            this.pendingThumbIds = [];
+            return;
+          }
+          await sleep(50);
+        }
+
+        const clipId = this.pendingThumbIds.shift();
+        if (!clipId) continue;
+
+        const clip = this.state.clips.find((c) => c.id === clipId);
+        if (!clip) {
+          this.sendDcEvent({
+            type: 'clip_thumbnail',
+            clipId,
+            thumbnailBase64: null,
+          });
+          continue;
+        }
+
+        const base64 = await getClipThumbnailBase64(clip);
+        if (!this.dataChannel || this.dataChannel.readyState !== 'open') {
+          this.pendingThumbIds = [];
+          break;
+        }
+
+        if (!base64) {
+          this.sendDcEvent({
+            type: 'clip_thumbnail',
+            clipId,
+            thumbnailBase64: null,
+          });
+          continue;
+        }
+
+        if (base64.length <= THUMB_CHUNK_CHAR_LIMIT) {
+          if (!(await this.waitForDataChannelDrain(THUMB_HIGH_WATERMARK_BYTES))) {
+            this.pendingThumbIds = [];
+            break;
+          }
+          this.sendDcEvent({
+            type: 'clip_thumbnail',
+            clipId,
+            thumbnailBase64: base64,
+          });
+          continue;
+        }
+
+        const totalParts = Math.ceil(base64.length / THUMB_CHUNK_CHAR_LIMIT);
+        for (let partIndex = 0; partIndex < totalParts; partIndex += 1) {
+          if (!(await this.waitForDataChannelDrain(THUMB_HIGH_WATERMARK_BYTES))) {
+            this.pendingThumbIds = [];
+            return;
+          }
+          const start = partIndex * THUMB_CHUNK_CHAR_LIMIT;
+          this.sendDcEvent({
+            type: 'clip_thumbnail',
+            clipId,
+            thumbnailBase64: base64.slice(start, start + THUMB_CHUNK_CHAR_LIMIT),
+            partIndex,
+            totalParts,
+          });
+        }
+      }
+    } finally {
+      this.thumbLoopRunning = false;
+    }
   }
 
   private async handleDataChannelCommand(cmd: DataChannelCommand): Promise<void> {
@@ -931,7 +1080,10 @@ class DoorbellController {
         await this.sendStateSnapshot();
         break;
       case 'list_clips':
-        await this.sendClipsList();
+        await this.sendClipsList(cmd);
+        break;
+      case 'get_thumbnails':
+        this.queueThumbnailRequests(cmd.clipIds);
         break;
       case 'start_manual_record':
         if (this.state.isRecording && this.activeRecordTrigger === 'motion') {
@@ -944,7 +1096,6 @@ class DoorbellController {
         break;
       case 'delete_clip':
         await this.deleteClip(cmd.clipId);
-        this.sendDcEvent({ type: 'clip_deleted', clipId: cmd.clipId });
         break;
       case 'cancel_stream':
         this.activeTransfers.set(cmd.transferId, false);
@@ -1004,18 +1155,11 @@ class DoorbellController {
         clip,
         CHUNK_SIZE_BYTES,
         async (chunk) => {
-          while (
-            this.dataChannel &&
-            this.dataChannel.readyState === 'open' &&
-            this.dataChannel.bufferedAmount > HIGH_WATERMARK_BYTES
-          ) {
-            await sleep(25);
-          }
-          if (
-            !this.dataChannel ||
-            this.dataChannel.readyState !== 'open' ||
-            !this.activeTransfers.get(transferId)
-          ) {
+          const ready = await this.waitForDataChannelDrain(
+            HIGH_WATERMARK_BYTES,
+            () => Boolean(this.activeTransfers.get(transferId)),
+          );
+          if (!ready || !this.dataChannel) {
             return;
           }
           this.dataChannel.send(chunk);
@@ -1050,6 +1194,7 @@ class DoorbellController {
       this.activeTransfers.set(key, false);
     }
     this.activeTransfers.clear();
+    this.pendingThumbIds = [];
     this.currentSessionId = null;
     this.pendingRemoteIce = [];
 

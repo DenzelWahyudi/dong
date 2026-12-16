@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   Film,
@@ -10,17 +10,18 @@ import {
   X,
 } from 'lucide-react';
 import type { ViewerSnapshot } from '../services/webrtcViewer';
-import type { ClipMetadata, RecordingTrigger } from '../types/doorbell';
+import type { ClipFilter, ClipMetadata, RecordingTrigger } from '../types/doorbell';
 
 interface RecordingsDrawerProps {
   snapshot: ViewerSnapshot;
   onConnect: () => void;
   onRefresh: () => void;
+  onFilterChange: (filter: ClipFilter) => void;
+  onLoadMore: () => void;
+  onRequestThumbnails: (clipIds: string[]) => void;
   onSelectClip: (clipId: string) => void;
   onDeleteClip: (clipId: string) => void;
 }
-
-type FilterTab = 'all' | RecordingTrigger;
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -47,22 +48,243 @@ function triggerBadgeStyles(trigger: RecordingTrigger): string {
   }
 }
 
+interface ClipRowProps {
+  clip: ClipMetadata;
+  thumbUrl: string | undefined;
+  cachedUrl: string | undefined;
+  isTransferring: boolean;
+  progressPct: number;
+  registerRow: (clipId: string, el: HTMLElement | null) => void;
+  onOpenClip: (clip: ClipMetadata) => void;
+  onDeleteClip: (clipId: string) => void;
+}
+
+const ClipRow = memo(function ClipRow({
+  clip,
+  thumbUrl,
+  cachedUrl,
+  isTransferring,
+  progressPct,
+  registerRow,
+  onOpenClip,
+  onDeleteClip,
+}: ClipRowProps) {
+  const rowRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      registerRow(clip.id, el);
+    },
+    [clip.id, registerRow],
+  );
+
+  return (
+    <div
+      ref={rowRef}
+      data-clip-id={clip.id}
+      className="group rounded-2xl border border-zinc-800/80 bg-[#08090c] p-2.5 transition hover:border-zinc-700">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => onOpenClip(clip)}
+          className="relative h-20 w-12 shrink-0 overflow-hidden rounded-xl bg-zinc-900">
+          {thumbUrl ? (
+            <img
+              src={thumbUrl}
+              alt="Clip thumbnail"
+              className="h-full w-full object-cover transition group-hover:scale-105"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center text-[10px] font-bold text-zinc-600">
+              MP4
+            </div>
+          )}
+          <span className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-90 transition group-hover:bg-black/20">
+            {isTransferring ? (
+              <Loader2 className="h-4 w-4 animate-spin text-[#D4FF00]" />
+            ) : (
+              <Play className="h-4 w-4 fill-white text-white" />
+            )}
+          </span>
+        </button>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span
+              className={`font-mono-tech rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${triggerBadgeStyles(clip.trigger)}`}>
+              {clip.trigger}
+            </span>
+            {cachedUrl && (
+              <span className="font-mono-tech text-[10px] text-emerald-400">
+                READY
+              </span>
+            )}
+          </div>
+          <p className="mt-1 truncate text-xs font-semibold text-zinc-100">
+            {new Date(clip.createdAt).toLocaleString()}
+          </p>
+          <p className="font-mono-tech text-[11px] text-zinc-500">
+            {formatDuration(clip.durationMs)} · {formatBytes(clip.sizeBytes)}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onDeleteClip(clip.id)}
+          className="rounded-xl border border-transparent p-2 text-zinc-500 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300"
+          title="Delete clip from smartphone">
+          <Trash2 className="h-4 w-4" />
+        </button>
+      </div>
+
+      {isTransferring && (
+        <div className="mt-2.5">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-900">
+            <div
+              className="h-full bg-[#D4FF00] transition-all duration-150"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+          <p className="font-mono-tech mt-1 text-[10px] text-[#D4FF00]">
+            Streaming from phone… {progressPct}%
+          </p>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export function RecordingsDrawer({
   snapshot,
   onConnect,
   onRefresh,
+  onFilterChange,
+  onLoadMore,
+  onRequestThumbnails,
   onSelectClip,
   onDeleteClip,
 }: RecordingsDrawerProps) {
-  const [filter, setFilter] = useState<FilterTab>('all');
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const rowElementsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const visibleIdsRef = useRef<Set<string>>(new Set());
+  const observerRef = useRef<IntersectionObserver | null>(null);
 
   const isLive = snapshot.phase === 'live';
+  const showList = isLive && snapshot.clips.length > 0;
 
-  const filteredClips = useMemo(() => {
-    if (filter === 'all') return snapshot.clips;
-    return snapshot.clips.filter((c) => c.trigger === filter);
-  }, [filter, snapshot.clips]);
+  const latestSyncRef = useRef({
+    phase: snapshot.phase,
+    clips: snapshot.clips,
+    fetchedThumbUrls: snapshot.fetchedThumbUrls,
+    onRequestThumbnails,
+  });
+
+  useEffect(() => {
+    latestSyncRef.current = {
+      phase: snapshot.phase,
+      clips: snapshot.clips,
+      fetchedThumbUrls: snapshot.fetchedThumbUrls,
+      onRequestThumbnails,
+    };
+  }, [
+    onRequestThumbnails,
+    snapshot.clips,
+    snapshot.fetchedThumbUrls,
+    snapshot.phase,
+  ]);
+
+  const flushVisibleThumbnails = useCallback(() => {
+    const { phase, clips, fetchedThumbUrls, onRequestThumbnails: requestThumbs } =
+      latestSyncRef.current;
+    if (phase !== 'live' || clips.length === 0) return;
+
+    const needed: string[] = [];
+    for (const clip of clips) {
+      if (visibleIdsRef.current.has(clip.id) && !fetchedThumbUrls[clip.id]) {
+        needed.push(clip.id);
+      }
+    }
+    if (needed.length > 0) {
+      requestThumbs(needed);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!showList) {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      visibleIdsRef.current.clear();
+      return;
+    }
+
+    const root = listContainerRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined') {
+      const fallbackIds = latestSyncRef.current.clips
+        .slice(0, 10)
+        .filter((c) => !latestSyncRef.current.fetchedThumbUrls[c.id])
+        .map((c) => c.id);
+      if (fallbackIds.length > 0) {
+        onRequestThumbnails(fallbackIds);
+      }
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const clipId = (entry.target as HTMLElement).dataset.clipId;
+          if (!clipId) continue;
+          if (entry.isIntersecting) {
+            visibleIdsRef.current.add(clipId);
+          } else {
+            visibleIdsRef.current.delete(clipId);
+          }
+        }
+        flushVisibleThumbnails();
+      },
+      {
+        root,
+        rootMargin: '280px 0px',
+        threshold: 0.01,
+      },
+    );
+
+    observerRef.current = observer;
+    for (const el of rowElementsRef.current.values()) {
+      observer.observe(el);
+    }
+
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+    };
+  }, [flushVisibleThumbnails, onRequestThumbnails, showList]);
+
+  useEffect(() => {
+    flushVisibleThumbnails();
+  }, [
+    flushVisibleThumbnails,
+    snapshot.clips,
+    snapshot.fetchedThumbUrls,
+    snapshot.phase,
+  ]);
+
+  const registerRow = useCallback((clipId: string, el: HTMLElement | null) => {
+    const map = rowElementsRef.current;
+    const prev = map.get(clipId);
+    if (prev && prev !== el) {
+      observerRef.current?.unobserve(prev);
+      visibleIdsRef.current.delete(clipId);
+      map.delete(clipId);
+    }
+    if (el) {
+      map.set(clipId, el);
+      observerRef.current?.observe(el);
+    } else if (prev) {
+      observerRef.current?.unobserve(prev);
+      visibleIdsRef.current.delete(clipId);
+      map.delete(clipId);
+    }
+  }, []);
 
   const activeClip: ClipMetadata | null = useMemo(
     () => snapshot.clips.find((c) => c.id === selectedClipId) ?? null,
@@ -71,12 +293,15 @@ export function RecordingsDrawer({
 
   const activeClipUrl = activeClip ? snapshot.fetchedClipUrls[activeClip.id] : undefined;
 
-  const handleOpenClip = (clip: ClipMetadata) => {
-    setSelectedClipId(clip.id);
-    if (!snapshot.fetchedClipUrls[clip.id]) {
-      onSelectClip(clip.id);
-    }
-  };
+  const handleOpenClip = useCallback(
+    (clip: ClipMetadata) => {
+      setSelectedClipId(clip.id);
+      if (!snapshot.fetchedClipUrls[clip.id]) {
+        onSelectClip(clip.id);
+      }
+    },
+    [onSelectClip, snapshot.fetchedClipUrls],
+  );
 
   return (
     <aside className="flex flex-col rounded-3xl border border-zinc-800/90 bg-[#0b0c10] p-4 sm:p-5">
@@ -85,9 +310,16 @@ export function RecordingsDrawer({
           <span className="font-mono-tech text-[10px] font-bold tracking-[0.18em] text-zinc-500">
             [ ON-DEVICE STORAGE ]
           </span>
-          <h2 className="mt-0.5 text-base font-bold text-white">
-            Phone Footage Archive
-          </h2>
+          <div className="mt-0.5 flex items-baseline gap-2">
+            <h2 className="text-base font-bold text-white">
+              Phone Footage Archive
+            </h2>
+            {isLive && (
+              <span className="font-mono-tech text-[11px] text-zinc-500">
+                {snapshot.clipsTotalCount}
+              </span>
+            )}
+          </div>
         </div>
 
         <button
@@ -109,9 +341,9 @@ export function RecordingsDrawer({
           <button
             key={tab}
             type="button"
-            onClick={() => setFilter(tab)}
+            onClick={() => onFilterChange(tab)}
             className={`font-mono-tech rounded-full border px-3 py-1 text-[11px] font-bold uppercase tracking-wider transition ${
-              filter === tab
+              snapshot.clipsFilter === tab
                 ? 'border-[#D4FF00] bg-[#D4FF00] text-[#050505]'
                 : 'border-zinc-800 bg-[#111318] text-zinc-400 hover:text-zinc-200'
             }`}>
@@ -137,7 +369,7 @@ export function RecordingsDrawer({
             Connect & Browse Clips
           </button>
         </div>
-      ) : filteredClips.length === 0 ? (
+      ) : snapshot.clips.length === 0 ? (
         <div className="mt-5 flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#07080b] p-6 text-center">
           <Film className="mb-2.5 h-6 w-6 text-zinc-600" />
           <p className="text-xs text-zinc-400">
@@ -147,8 +379,10 @@ export function RecordingsDrawer({
           </p>
         </div>
       ) : (
-        <div className="mt-4 flex max-h-[540px] flex-col gap-2.5 overflow-y-auto pr-1">
-          {filteredClips.map((clip) => {
+        <div
+          ref={listContainerRef}
+          className="mt-4 flex max-h-[540px] flex-col gap-2.5 overflow-y-auto pr-1">
+          {snapshot.clips.map((clip) => {
             const isTransferring = snapshot.activeTransfer?.clipId === clip.id;
             const progressPct =
               isTransferring && snapshot.activeTransfer && snapshot.activeTransfer.totalBytes > 0
@@ -161,82 +395,36 @@ export function RecordingsDrawer({
                     ),
                   )
                 : 0;
-            const cachedUrl = snapshot.fetchedClipUrls[clip.id];
 
             return (
-              <div
+              <ClipRow
                 key={clip.id}
-                className="group rounded-2xl border border-zinc-800/80 bg-[#08090c] p-2.5 transition hover:border-zinc-700">
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenClip(clip)}
-                    className="relative h-20 w-12 shrink-0 overflow-hidden rounded-xl bg-zinc-900">
-                    {clip.thumbnailBase64 ? (
-                      <img
-                        src={`data:image/jpeg;base64,${clip.thumbnailBase64}`}
-                        alt="Clip thumbnail"
-                        className="h-full w-full object-cover transition group-hover:scale-105"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-[10px] font-bold text-zinc-600">
-                        MP4
-                      </div>
-                    )}
-                    <span className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-90 transition group-hover:bg-black/20">
-                      {isTransferring ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[#D4FF00]" />
-                      ) : (
-                        <Play className="h-4 w-4 fill-white text-white" />
-                      )}
-                    </span>
-                  </button>
-
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`font-mono-tech rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${triggerBadgeStyles(clip.trigger)}`}>
-                        {clip.trigger}
-                      </span>
-                      {cachedUrl && (
-                        <span className="font-mono-tech text-[10px] text-emerald-400">
-                          READY
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 truncate text-xs font-semibold text-zinc-100">
-                      {new Date(clip.createdAt).toLocaleString()}
-                    </p>
-                    <p className="font-mono-tech text-[11px] text-zinc-500">
-                      {formatDuration(clip.durationMs)} · {formatBytes(clip.sizeBytes)}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onDeleteClip(clip.id)}
-                    className="rounded-xl border border-transparent p-2 text-zinc-500 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300"
-                    title="Delete clip from smartphone">
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-
-                {isTransferring && (
-                  <div className="mt-2.5">
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-900">
-                      <div
-                        className="h-full bg-[#D4FF00] transition-all duration-150"
-                        style={{ width: `${progressPct}%` }}
-                      />
-                    </div>
-                    <p className="font-mono-tech mt-1 text-[10px] text-[#D4FF00]">
-                      Streaming from phone… {progressPct}%
-                    </p>
-                  </div>
-                )}
-              </div>
+                clip={clip}
+                thumbUrl={snapshot.fetchedThumbUrls[clip.id]}
+                cachedUrl={snapshot.fetchedClipUrls[clip.id]}
+                isTransferring={isTransferring}
+                progressPct={progressPct}
+                registerRow={registerRow}
+                onOpenClip={handleOpenClip}
+                onDeleteClip={onDeleteClip}
+              />
             );
           })}
+
+          {snapshot.clipsHasMore && (
+            <button
+              type="button"
+              disabled={snapshot.clipsLoadingMore}
+              onClick={onLoadMore}
+              className="mt-1 inline-flex items-center justify-center gap-2 rounded-2xl border border-zinc-800 bg-[#101218] px-4 py-2.5 text-xs font-semibold text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50">
+              {snapshot.clipsLoadingMore && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D4FF00]" />
+              )}
+              {snapshot.clipsLoadingMore
+                ? 'Loading older clips…'
+                : `Load older clips (${snapshot.clips.length} of ${snapshot.clipsTotalCount})`}
+            </button>
+          )}
         </div>
       )}
 

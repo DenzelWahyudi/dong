@@ -10,17 +10,32 @@ const RECORDINGS_DIR = new Directory(DONG_DIR, 'recordings');
 const SETTINGS_FILE = new File(DONG_DIR, 'settings.json');
 const CLIPS_INDEX_FILE = new File(DONG_DIR, 'clips.json');
 
+let directoriesEnsured = false;
+let cachedClips: ClipMetadata[] | null = null;
+let indexQueue: Promise<unknown> = Promise.resolve();
+
 function uriToNativePath(uri: string): string {
   return decodeURI(uri.replace(/^file:\/\//, ''));
 }
 
 function ensureDirectories(): void {
+  if (directoriesEnsured) return;
   if (!DONG_DIR.exists) {
     DONG_DIR.create({ intermediates: true, idempotent: true });
   }
   if (!RECORDINGS_DIR.exists) {
     RECORDINGS_DIR.create({ intermediates: true, idempotent: true });
   }
+  directoriesEnsured = true;
+}
+
+function withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = indexQueue.then(fn, fn);
+  indexQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
 function buildDefaultSettings(): DoorbellSettings {
@@ -125,23 +140,28 @@ export function getClipThumbnailFile(filename: string): File {
   return new File(RECORDINGS_DIR, filename);
 }
 
-export async function loadClipsIndex(): Promise<ClipMetadata[]> {
-  ensureDirectories();
-  if (!CLIPS_INDEX_FILE.exists) {
-    return [];
-  }
-  try {
-    const raw = await CLIPS_INDEX_FILE.text();
-    const clips = JSON.parse(raw) as ClipMetadata[];
-    return clips
-      .filter((clip) => getClipMp4File(clip.filename).exists)
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } catch {
-    return [];
-  }
+function deleteClipFiles(clip: ClipMetadata): void {
+  const mp4 = getClipMp4File(clip.filename);
+  const thumb = getClipThumbnailFile(clip.thumbnailFilename);
+  if (mp4.exists) mp4.delete();
+  if (thumb.exists) thumb.delete();
 }
 
-async function saveClipsIndex(clips: ClipMetadata[]): Promise<void> {
+function listRecordingFilenames(): Set<string> {
+  if (!RECORDINGS_DIR.exists) {
+    directoriesEnsured = false;
+    ensureDirectories();
+  }
+  const names = new Set<string>();
+  for (const entry of RECORDINGS_DIR.list()) {
+    if (entry instanceof File) {
+      names.add(entry.name);
+    }
+  }
+  return names;
+}
+
+async function saveClipsIndexUnlocked(clips: ClipMetadata[]): Promise<void> {
   ensureDirectories();
   if (!CLIPS_INDEX_FILE.exists) {
     CLIPS_INDEX_FILE.create({ intermediates: true, overwrite: true });
@@ -149,76 +169,146 @@ async function saveClipsIndex(clips: ClipMetadata[]): Promise<void> {
   await CLIPS_INDEX_FILE.write(JSON.stringify(clips));
 }
 
-export async function appendClip(clip: ClipMetadata): Promise<ClipMetadata[]> {
-  const existing = await loadClipsIndex();
-  const next = [clip, ...existing.filter((item) => item.id !== clip.id)];
-  await saveClipsIndex(next);
-  return next;
-}
-
-export async function deleteClipById(clipId: string): Promise<ClipMetadata[]> {
-  const existing = await loadClipsIndex();
-  const target = existing.find((item) => item.id === clipId);
-  if (target) {
-    const mp4 = getClipMp4File(target.filename);
-    const thumb = getClipThumbnailFile(target.thumbnailFilename);
-    if (mp4.exists) mp4.delete();
-    if (thumb.exists) thumb.delete();
-  }
-  const next = existing.filter((item) => item.id !== clipId);
-  await saveClipsIndex(next);
-  return next;
-}
-
-export async function enforceStorageQuota(
-  maxStorageMb: number,
+async function loadClipsIndexUnlocked(
+  forceDiskVerify: boolean,
 ): Promise<ClipMetadata[]> {
+  if (cachedClips !== null && !forceDiskVerify) {
+    return cachedClips;
+  }
+
+  ensureDirectories();
+
+  let sourceClips: ClipMetadata[];
+  if (cachedClips !== null) {
+    sourceClips = cachedClips;
+  } else {
+    if (!CLIPS_INDEX_FILE.exists) {
+      cachedClips = [];
+      return cachedClips;
+    }
+    try {
+      const raw = await CLIPS_INDEX_FILE.text();
+      sourceClips = JSON.parse(raw) as ClipMetadata[];
+    } catch {
+      cachedClips = [];
+      return cachedClips;
+    }
+  }
+
+  // Single directory listing avoids O(N) per-file native stat calls.
+  const existingNames = listRecordingFilenames();
+  const valid = sourceClips
+    .filter((clip) => existingNames.has(clip.filename))
+    .sort((a, b) => b.createdAt - a.createdAt);
+
+  if (valid.length !== sourceClips.length) {
+    await saveClipsIndexUnlocked(valid);
+  }
+
+  cachedClips = valid;
+  return valid;
+}
+
+async function applyStorageQuotaUnlocked(
+  sourceClips: ClipMetadata[],
+  maxStorageMb: number,
+  alwaysPersist = false,
+): Promise<{ clips: ClipMetadata[]; deletedIds: string[] }> {
   const maxBytes = Math.max(64, maxStorageMb) * 1024 * 1024;
-  let clips = await loadClipsIndex();
-  let totalBytes = clips.reduce((acc, c) => acc + c.sizeBytes, 0);
+  let totalBytes = sourceClips.reduce((acc, c) => acc + c.sizeBytes, 0);
 
   if (totalBytes <= maxBytes) {
-    return clips;
+    if (alwaysPersist) {
+      await saveClipsIndexUnlocked(sourceClips);
+      cachedClips = sourceClips;
+    }
+    return { clips: sourceClips, deletedIds: [] };
   }
 
   // Delete oldest motion-loop clips first to preserve doorbell ring & manual footage
-  const motionOldestFirst = clips
+  const motionOldestFirst = sourceClips
     .filter((c) => c.trigger === 'motion')
     .sort((a, b) => a.createdAt - b.createdAt);
 
   const deletedIds = new Set<string>();
   for (const candidate of motionOldestFirst) {
     if (totalBytes <= maxBytes) break;
-    const mp4 = getClipMp4File(candidate.filename);
-    const thumb = getClipThumbnailFile(candidate.thumbnailFilename);
-    if (mp4.exists) mp4.delete();
-    if (thumb.exists) thumb.delete();
+    deleteClipFiles(candidate);
     deletedIds.add(candidate.id);
     totalBytes -= candidate.sizeBytes;
   }
 
   // If still over quota, purge oldest non-motion clips
   if (totalBytes > maxBytes) {
-    const remainingOldest = clips
+    const remainingOldest = sourceClips
       .filter((c) => !deletedIds.has(c.id))
       .sort((a, b) => a.createdAt - b.createdAt);
 
     for (const candidate of remainingOldest) {
       if (totalBytes <= maxBytes) break;
-      const mp4 = getClipMp4File(candidate.filename);
-      const thumb = getClipThumbnailFile(candidate.thumbnailFilename);
-      if (mp4.exists) mp4.delete();
-      if (thumb.exists) thumb.delete();
+      deleteClipFiles(candidate);
       deletedIds.add(candidate.id);
       totalBytes -= candidate.sizeBytes;
     }
   }
 
-  if (deletedIds.size > 0) {
-    clips = clips.filter((c) => !deletedIds.has(c.id));
-    await saveClipsIndex(clips);
+  if (deletedIds.size === 0) {
+    if (alwaysPersist) {
+      await saveClipsIndexUnlocked(sourceClips);
+      cachedClips = sourceClips;
+    }
+    return { clips: sourceClips, deletedIds: [] };
   }
-  return clips;
+
+  const remaining = sourceClips.filter((c) => !deletedIds.has(c.id));
+  await saveClipsIndexUnlocked(remaining);
+  cachedClips = remaining;
+  return {
+    clips: remaining,
+    deletedIds: Array.from(deletedIds),
+  };
+}
+
+export async function loadClipsIndex(
+  forceDiskVerify = false,
+): Promise<ClipMetadata[]> {
+  return withIndexLock(() => loadClipsIndexUnlocked(forceDiskVerify));
+}
+
+export async function appendClipAndEnforceQuota(
+  clip: ClipMetadata,
+  maxStorageMb: number,
+): Promise<{ clips: ClipMetadata[]; deletedIds: string[] }> {
+  return withIndexLock(async () => {
+    const existing = await loadClipsIndexUnlocked(false);
+    const next = [clip, ...existing.filter((item) => item.id !== clip.id)].sort(
+      (a, b) => b.createdAt - a.createdAt,
+    );
+    return applyStorageQuotaUnlocked(next, maxStorageMb, true);
+  });
+}
+
+export async function deleteClipById(clipId: string): Promise<ClipMetadata[]> {
+  return withIndexLock(async () => {
+    const existing = await loadClipsIndexUnlocked(false);
+    const target = existing.find((item) => item.id === clipId);
+    if (target) {
+      deleteClipFiles(target);
+    }
+    const next = existing.filter((item) => item.id !== clipId);
+    await saveClipsIndexUnlocked(next);
+    cachedClips = next;
+    return next;
+  });
+}
+
+export async function enforceStorageQuota(
+  maxStorageMb: number,
+): Promise<{ clips: ClipMetadata[]; deletedIds: string[] }> {
+  return withIndexLock(async () => {
+    const existing = await loadClipsIndexUnlocked(false);
+    return applyStorageQuotaUnlocked(existing, maxStorageMb);
+  });
 }
 
 export async function getClipThumbnailBase64(

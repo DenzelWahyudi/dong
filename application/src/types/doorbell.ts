@@ -1,5 +1,7 @@
 export type RecordingTrigger = 'ring' | 'manual' | 'motion';
 
+export type ClipFilter = 'all' | RecordingTrigger;
+
 export type ScreenIdleMode = 'blackout_motion' | 'dim_always_on';
 
 export type DoorbellStatus =
@@ -41,7 +43,6 @@ export interface ClipMetadata {
   createdAt: number;
   durationMs: number;
   sizeBytes: number;
-  thumbnailBase64?: string;
 }
 
 export interface DeviceTelemetrySnapshot {
@@ -118,7 +119,14 @@ export type RemoteConfigurableSettings = Partial<
 
 export type DataChannelCommand =
   | { type: 'get_state' }
-  | { type: 'list_clips' }
+  | {
+      type: 'list_clips';
+      syncId?: string;
+      trigger?: ClipFilter;
+      offset?: number;
+      limit?: number;
+    }
+  | { type: 'get_thumbnails'; clipIds: string[] }
   | { type: 'stream_clip'; transferId: string; clipId: string }
   | { type: 'cancel_stream'; transferId: string }
   | { type: 'delete_clip'; clipId: string }
@@ -136,8 +144,25 @@ export type DataChannelEvent =
       telemetry: DeviceTelemetrySnapshot;
       settings: RemoteConfigurableSettings;
     }
-  | { type: 'clips_list'; clips: ClipMetadata[] }
+  | {
+      type: 'clips_list';
+      syncId?: string;
+      trigger: ClipFilter;
+      offset: number;
+      totalCount: number;
+      hasMore: boolean;
+      clips: ClipMetadata[];
+    }
+  | { type: 'clip_added'; clip: ClipMetadata; deletedIds?: string[] }
   | { type: 'clip_deleted'; clipId: string }
+  | { type: 'clips_removed'; clipIds: string[] }
+  | {
+      type: 'clip_thumbnail';
+      clipId: string;
+      thumbnailBase64: string | null;
+      partIndex?: number;
+      totalParts?: number;
+    }
   | {
       type: 'clip_stream_start';
       transferId: string;

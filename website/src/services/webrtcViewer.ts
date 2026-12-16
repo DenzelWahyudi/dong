@@ -6,6 +6,7 @@ import {
   verifyEnvelope,
 } from './crypto';
 import type {
+  ClipFilter,
   ClipMetadata,
   DataChannelCommand,
   DataChannelEvent,
@@ -45,13 +46,40 @@ export interface ViewerSnapshot {
   telemetry: DeviceTelemetrySnapshot | null;
   remoteSettings: RemoteDoorbellSettings | null;
   clips: ClipMetadata[];
+  clipsFilter: ClipFilter;
+  clipsTotalCount: number;
+  clipsHasMore: boolean;
   clipsLoading: boolean;
+  clipsLoadingMore: boolean;
   activeTransfer: ActiveClipTransfer | null;
   fetchedClipUrls: Record<string, string>;
+  fetchedThumbUrls: Record<string, string>;
   ringAlertBanner: number | null;
 }
 
 type ViewerListener = (snapshot: ViewerSnapshot) => void;
+
+const DEFAULT_CLIPS_PAGE_SIZE = 50;
+const MAX_THUMBNAIL_BATCH = 30;
+
+function base64ToBlobUrl(base64: string, mimeType: string): string | null {
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+  } catch {
+    return null;
+  }
+}
+
+function revokeObjectUrls(urls: Record<string, string>): void {
+  for (const url of Object.values(urls)) {
+    URL.revokeObjectURL(url);
+  }
+}
 
 export class DongWebRtcViewer {
   private listeners = new Set<ViewerListener>();
@@ -76,6 +104,15 @@ export class DongWebRtcViewer {
     receivedBytes: number;
     chunks: ArrayBuffer[];
   } | null = null;
+  private pendingListSyncId: string | null = null;
+  private inFlightThumbIds = new Set<string>();
+  private unavailableThumbIds = new Set<string>();
+  private pendingThumbParts = new Map<
+    string,
+    { totalParts: number; parts: (string | undefined)[]; received: number }
+  >();
+  private queuedThumbIds: string[] = [];
+  private thumbRequestTimer: ReturnType<typeof setTimeout> | null = null;
 
   private snapshot: ViewerSnapshot = {
     mqttConnected: false,
@@ -90,9 +127,14 @@ export class DongWebRtcViewer {
     telemetry: null,
     remoteSettings: null,
     clips: [],
+    clipsFilter: 'all',
+    clipsTotalCount: 0,
+    clipsHasMore: false,
     clipsLoading: false,
+    clipsLoadingMore: false,
     activeTransfer: null,
     fetchedClipUrls: {},
+    fetchedThumbUrls: {},
     ringAlertBanner: null,
   };
 
@@ -219,10 +261,18 @@ export class DongWebRtcViewer {
       }
       this.client = null;
     }
+    revokeObjectUrls(this.snapshot.fetchedClipUrls);
+    revokeObjectUrls(this.snapshot.fetchedThumbUrls);
+    this.unavailableThumbIds.clear();
     this.patch({
       mqttConnected: false,
       doorbellOnline: false,
       presence: null,
+      clips: [],
+      clipsTotalCount: 0,
+      clipsHasMore: false,
+      fetchedClipUrls: {},
+      fetchedThumbUrls: {},
     });
   }
 
@@ -303,6 +353,7 @@ export class DongWebRtcViewer {
     this.sessionId = null;
     this.pendingRemoteIce = [];
     this.activeIncomingTransfer = null;
+    this.resetClipSyncState();
 
     void this.setTalkActive(false);
 
@@ -331,7 +382,19 @@ export class DongWebRtcViewer {
       micActive: false,
       activeTransfer: null,
       clipsLoading: false,
+      clipsLoadingMore: false,
     });
+  }
+
+  private resetClipSyncState(): void {
+    this.pendingListSyncId = null;
+    this.inFlightThumbIds.clear();
+    this.pendingThumbParts.clear();
+    this.queuedThumbIds = [];
+    if (this.thumbRequestTimer) {
+      clearTimeout(this.thumbRequestTimer);
+      this.thumbRequestTimer = null;
+    }
   }
 
   private buildIceServers(): RTCIceServer[] {
@@ -498,6 +561,65 @@ export class DongWebRtcViewer {
     return true;
   }
 
+  private removeClipsState(clipIds: string[]): {
+    clips: ClipMetadata[];
+    fetchedClipUrls: Record<string, string>;
+    fetchedThumbUrls: Record<string, string>;
+    removedVisibleCount: number;
+  } {
+    const idSet = new Set(clipIds);
+    const nextClipUrls = { ...this.snapshot.fetchedClipUrls };
+    const nextThumbUrls = { ...this.snapshot.fetchedThumbUrls };
+    for (const id of idSet) {
+      if (nextClipUrls[id]) {
+        URL.revokeObjectURL(nextClipUrls[id]);
+        delete nextClipUrls[id];
+      }
+      if (nextThumbUrls[id]) {
+        URL.revokeObjectURL(nextThumbUrls[id]);
+        delete nextThumbUrls[id];
+      }
+      this.unavailableThumbIds.delete(id);
+      this.inFlightThumbIds.delete(id);
+      this.pendingThumbParts.delete(id);
+    }
+
+    let removedVisibleCount = 0;
+    const nextClips = this.snapshot.clips.filter((c) => {
+      if (idSet.has(c.id)) {
+        removedVisibleCount += 1;
+        return false;
+      }
+      return true;
+    });
+
+    return {
+      clips: nextClips,
+      fetchedClipUrls: nextClipUrls,
+      fetchedThumbUrls: nextThumbUrls,
+      removedVisibleCount,
+    };
+  }
+
+  private storeClipThumbnail(clipId: string, base64: string): void {
+    const objectUrl = base64ToBlobUrl(base64, 'image/jpeg');
+    if (!objectUrl) {
+      this.unavailableThumbIds.add(clipId);
+      return;
+    }
+    const prevUrl = this.snapshot.fetchedThumbUrls[clipId];
+    if (prevUrl) {
+      URL.revokeObjectURL(prevUrl);
+    }
+    this.unavailableThumbIds.delete(clipId);
+    this.patch({
+      fetchedThumbUrls: {
+        ...this.snapshot.fetchedThumbUrls,
+        [clipId]: objectUrl,
+      },
+    });
+  }
+
   private handleDataChannelEvent(ev: DataChannelEvent): void {
     switch (ev.type) {
       case 'state_snapshot':
@@ -508,22 +630,139 @@ export class DongWebRtcViewer {
           remoteSettings: ev.settings,
         });
         break;
-      case 'clips_list':
-        this.patch({
-          clips: ev.clips,
-          clipsLoading: false,
-        });
-        break;
-      case 'clip_deleted': {
-        const nextUrls = { ...this.snapshot.fetchedClipUrls };
-        if (nextUrls[ev.clipId]) {
-          URL.revokeObjectURL(nextUrls[ev.clipId]);
-          delete nextUrls[ev.clipId];
+      case 'clips_list': {
+        if (ev.syncId && this.pendingListSyncId && ev.syncId !== this.pendingListSyncId) {
+          break;
+        }
+        if (ev.syncId && ev.syncId === this.pendingListSyncId) {
+          this.pendingListSyncId = null;
+        }
+        let nextClips: ClipMetadata[];
+        if (ev.offset > 0) {
+          const seen = new Set(this.snapshot.clips.map((c) => c.id));
+          nextClips = [
+            ...this.snapshot.clips,
+            ...ev.clips.filter((c) => !seen.has(c.id)),
+          ];
+        } else {
+          nextClips = ev.clips;
         }
         this.patch({
-          clips: this.snapshot.clips.filter((c) => c.id !== ev.clipId),
-          fetchedClipUrls: nextUrls,
+          clips: nextClips,
+          clipsFilter: ev.trigger,
+          clipsTotalCount: ev.totalCount,
+          clipsHasMore: ev.hasMore,
+          clipsLoading: false,
+          clipsLoadingMore: false,
         });
+        break;
+      }
+      case 'clip_added': {
+        const deletedIds = ev.deletedIds ?? [];
+        const base =
+          deletedIds.length > 0
+            ? this.removeClipsState(deletedIds)
+            : {
+                clips: this.snapshot.clips,
+                fetchedClipUrls: this.snapshot.fetchedClipUrls,
+                fetchedThumbUrls: this.snapshot.fetchedThumbUrls,
+                removedVisibleCount: 0,
+              };
+        const matchesFilter =
+          this.snapshot.clipsFilter === 'all' ||
+          this.snapshot.clipsFilter === ev.clip.trigger;
+        const alreadyPresent = base.clips.some((c) => c.id === ev.clip.id);
+        const nextClips =
+          matchesFilter && !alreadyPresent
+            ? [ev.clip, ...base.clips]
+            : base.clips;
+        const removedTotalDelta =
+          this.snapshot.clipsFilter === 'all'
+            ? deletedIds.length
+            : base.removedVisibleCount;
+        const nextTotal = Math.max(
+          nextClips.length,
+          this.snapshot.clipsTotalCount +
+            (matchesFilter && !alreadyPresent ? 1 : 0) -
+            removedTotalDelta,
+        );
+        this.patch({
+          clips: nextClips,
+          clipsTotalCount: nextTotal,
+          clipsHasMore: nextClips.length < nextTotal,
+          fetchedClipUrls: base.fetchedClipUrls,
+          fetchedThumbUrls: base.fetchedThumbUrls,
+        });
+        break;
+      }
+      case 'clip_deleted': {
+        const next = this.removeClipsState([ev.clipId]);
+        const removedDelta =
+          this.snapshot.clipsFilter === 'all' ? 1 : next.removedVisibleCount;
+        const nextTotal = Math.max(
+          next.clips.length,
+          this.snapshot.clipsTotalCount - removedDelta,
+        );
+        this.patch({
+          clips: next.clips,
+          clipsTotalCount: nextTotal,
+          clipsHasMore: next.clips.length < nextTotal,
+          fetchedClipUrls: next.fetchedClipUrls,
+          fetchedThumbUrls: next.fetchedThumbUrls,
+        });
+        break;
+      }
+      case 'clips_removed': {
+        if (ev.clipIds.length === 0) break;
+        const next = this.removeClipsState(ev.clipIds);
+        const removedDelta =
+          this.snapshot.clipsFilter === 'all'
+            ? ev.clipIds.length
+            : next.removedVisibleCount;
+        const nextTotal = Math.max(
+          next.clips.length,
+          this.snapshot.clipsTotalCount - removedDelta,
+        );
+        this.patch({
+          clips: next.clips,
+          clipsTotalCount: nextTotal,
+          clipsHasMore: next.clips.length < nextTotal,
+          fetchedClipUrls: next.fetchedClipUrls,
+          fetchedThumbUrls: next.fetchedThumbUrls,
+        });
+        break;
+      }
+      case 'clip_thumbnail': {
+        this.inFlightThumbIds.delete(ev.clipId);
+        if (ev.thumbnailBase64 === null) {
+          this.pendingThumbParts.delete(ev.clipId);
+          this.unavailableThumbIds.add(ev.clipId);
+          break;
+        }
+        const totalParts = ev.totalParts ?? 1;
+        if (totalParts <= 1) {
+          this.pendingThumbParts.delete(ev.clipId);
+          this.storeClipThumbnail(ev.clipId, ev.thumbnailBase64);
+          break;
+        }
+        const partIndex = ev.partIndex ?? 0;
+        let entry = this.pendingThumbParts.get(ev.clipId);
+        if (!entry || entry.totalParts !== totalParts) {
+          entry = {
+            totalParts,
+            parts: new Array<string | undefined>(totalParts),
+            received: 0,
+          };
+          this.pendingThumbParts.set(ev.clipId, entry);
+        }
+        if (entry.parts[partIndex] === undefined) {
+          entry.received += 1;
+        }
+        entry.parts[partIndex] = ev.thumbnailBase64;
+        if (entry.received >= totalParts) {
+          this.pendingThumbParts.delete(ev.clipId);
+          this.storeClipThumbnail(ev.clipId, entry.parts.join(''));
+        }
         break;
       }
       case 'recording_changed':
@@ -657,10 +896,99 @@ export class DongWebRtcViewer {
     }
   }
 
-  refreshClips(): void {
-    if (this.sendCommand({ type: 'list_clips' })) {
-      this.patch({ clipsLoading: true });
+  refreshClips(trigger: ClipFilter = this.snapshot.clipsFilter): void {
+    this.unavailableThumbIds.clear();
+    this.inFlightThumbIds.clear();
+    this.pendingThumbParts.clear();
+    const syncId = generateRandomHex(4);
+    this.pendingListSyncId = syncId;
+    if (
+      this.sendCommand({
+        type: 'list_clips',
+        syncId,
+        trigger,
+        offset: 0,
+        limit: DEFAULT_CLIPS_PAGE_SIZE,
+      })
+    ) {
+      this.patch({
+        clipsFilter: trigger,
+        clipsLoading: true,
+        clipsLoadingMore: false,
+      });
+    } else {
+      this.pendingListSyncId = null;
     }
+  }
+
+  setClipsFilter(trigger: ClipFilter): void {
+    if (trigger === this.snapshot.clipsFilter) return;
+    if (this.dc && this.dc.readyState === 'open') {
+      this.refreshClips(trigger);
+    } else {
+      this.patch({ clipsFilter: trigger });
+    }
+  }
+
+  loadMoreClips(): void {
+    if (
+      this.snapshot.clipsLoading ||
+      this.snapshot.clipsLoadingMore ||
+      !this.snapshot.clipsHasMore
+    ) {
+      return;
+    }
+    const syncId = generateRandomHex(4);
+    this.pendingListSyncId = syncId;
+    if (
+      this.sendCommand({
+        type: 'list_clips',
+        syncId,
+        trigger: this.snapshot.clipsFilter,
+        offset: this.snapshot.clips.length,
+        limit: DEFAULT_CLIPS_PAGE_SIZE,
+      })
+    ) {
+      this.patch({ clipsLoadingMore: true });
+    } else {
+      this.pendingListSyncId = null;
+    }
+  }
+
+  requestThumbnails(clipIds: string[]): void {
+    if (!this.dc || this.dc.readyState !== 'open') return;
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const id of clipIds) {
+      if (
+        id &&
+        !seen.has(id) &&
+        !this.snapshot.fetchedThumbUrls[id] &&
+        !this.unavailableThumbIds.has(id)
+      ) {
+        seen.add(id);
+        unique.push(id);
+        if (unique.length >= MAX_THUMBNAIL_BATCH) break;
+      }
+    }
+    if (unique.length === 0) return;
+
+    this.queuedThumbIds = unique;
+    if (this.thumbRequestTimer) return;
+
+    this.thumbRequestTimer = setTimeout(() => {
+      this.thumbRequestTimer = null;
+      if (!this.dc || this.dc.readyState !== 'open') return;
+      const needed = this.queuedThumbIds.filter(
+        (id) =>
+          !this.snapshot.fetchedThumbUrls[id] && !this.unavailableThumbIds.has(id),
+      );
+      if (needed.length === 0) return;
+      const hasNewRequest = needed.some((id) => !this.inFlightThumbIds.has(id));
+      if (!hasNewRequest) return;
+      this.inFlightThumbIds = new Set(needed);
+      this.sendCommand({ type: 'get_thumbnails', clipIds: needed });
+    }, 20);
   }
 
   requestClipStream(clipId: string): void {

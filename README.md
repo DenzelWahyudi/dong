@@ -205,7 +205,7 @@ For silent, zero-prompt **Device Owner Lock Task** mode (disabling Home, Recents
 
 - **MQTT Topics:** `dong/v1/<hash>/presence` (retained JSON + MQTT Last Will offline payload) and `dong/v1/<hash>/signal` (`qos: 1`), where `<hash>` is the first 32 hex characters of `SHA-256("dong:v1:<doorbellId>:<pairingSecret>")`.
 - **Envelope Signing:** `{ v: 1, id, from, sessionId, ts, type, payload, sig }` signed with HMAC-SHA256 over `v|id|from|sessionId|ts|type|JSON(payload)`. Signal types: `ring_alert`, `connect_request`, `offer`, `answer`, `ice`, `hangup`, `ping`.
-- **WebRTC DataChannel (`dong-control`):** JSON commands (`get_state`, `list_clips`, `stream_clip`, `cancel_stream`, `delete_clip`, `start_manual_record`, `stop_manual_record`, `update_settings`, `speaker_state`) and binary MP4 streaming in `16 KB` chunks.
+- **WebRTC DataChannel (`dong-control`):** JSON commands (`get_state`, `list_clips`, `get_thumbnails`, `stream_clip`, `cancel_stream`, `delete_clip`, `start_manual_record`, `stop_manual_record`, `update_settings`, `speaker_state`) and binary MP4 streaming in `16 KB` chunks.
 
 ---
 
