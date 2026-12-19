@@ -169,6 +169,8 @@ export function RecordingsDrawer({
   const observerRef = useRef<IntersectionObserver | null>(null);
 
   const isLive = snapshot.phase === 'live';
+  const isConnecting =
+    snapshot.phase === 'requesting' || snapshot.phase === 'connecting';
   const showList = isLive && snapshot.clips.length > 0;
 
   const latestSyncRef = useRef({
@@ -362,12 +364,33 @@ export function RecordingsDrawer({
           <p className="mt-1 text-xs text-zinc-500">
             Connect to the doorbell to browse thumbnails and stream saved MP4 clips directly over encrypted P2P DataChannel.
           </p>
-          <button
-            type="button"
-            onClick={onConnect}
-            className="mt-4 rounded-full bg-white px-4 py-2 text-xs font-bold text-[#050505] transition hover:bg-[#D4FF00]">
-            Connect & Browse Clips
-          </button>
+          <div className="relative mt-4 inline-flex">
+            {isConnecting && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-1 animate-pulse rounded-full bg-[#D4FF00]/25 blur-sm motion-reduce:hidden"
+              />
+            )}
+            <button
+              type="button"
+              onClick={onConnect}
+              disabled={isConnecting}
+              aria-busy={isConnecting}
+              className={`relative inline-flex items-center justify-center gap-2 rounded-full px-4 py-2 text-xs font-bold text-[#050505] transition-all duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4FF00]/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#07080b] ${
+                isConnecting
+                  ? 'cursor-wait bg-[#D4FF00] shadow-[0_0_20px_rgba(212,255,0,0.3)]'
+                  : 'cursor-pointer bg-white hover:bg-[#D4FF00] active:scale-95'
+              }`}>
+              {isConnecting && (
+                <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+              )}
+              {isConnecting
+                ? snapshot.phase === 'requesting'
+                  ? 'Waking Doorbell…'
+                  : 'Connecting…'
+                : 'Connect & Browse Clips'}
+            </button>
+          </div>
         </div>
       ) : snapshot.clips.length === 0 ? (
         <div className="mt-5 flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#07080b] p-6 text-center">
