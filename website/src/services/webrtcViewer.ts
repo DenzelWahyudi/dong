@@ -5,6 +5,7 @@ import {
   signEnvelope,
   verifyEnvelope,
 } from './crypto';
+import { Fmp4StreamPlayer, isMseFmp4Supported } from './fmp4Player';
 import type {
   ClipFilter,
   ClipMetadata,
@@ -33,6 +34,12 @@ export interface ActiveClipTransfer {
   totalBytes: number;
 }
 
+export interface StreamingClipPlayback {
+  clipId: string;
+  url: string;
+  isManagedMediaSource: boolean;
+}
+
 export interface ViewerSnapshot {
   mqttConnected: boolean;
   doorbellOnline: boolean;
@@ -52,6 +59,7 @@ export interface ViewerSnapshot {
   clipsLoading: boolean;
   clipsLoadingMore: boolean;
   activeTransfer: ActiveClipTransfer | null;
+  streamingClip: StreamingClipPlayback | null;
   fetchedClipUrls: Record<string, string>;
   fetchedThumbUrls: Record<string, string>;
   ringAlertBanner: number | null;
@@ -61,6 +69,7 @@ type ViewerListener = (snapshot: ViewerSnapshot) => void;
 
 const DEFAULT_CLIPS_PAGE_SIZE = 50;
 const MAX_THUMBNAIL_BATCH = 30;
+const TRANSFER_PROGRESS_THROTTLE_MS = 100;
 
 function base64ToBlobUrl(base64: string, mimeType: string): string | null {
   try {
@@ -86,6 +95,7 @@ export class DongWebRtcViewer {
   private client: MqttClient | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
+  private mediaDc: RTCDataChannel | null = null;
   private audioTransceiver: RTCRtpTransceiver | null = null;
   private localMicStream: MediaStream | null = null;
 
@@ -97,6 +107,10 @@ export class DongWebRtcViewer {
   private staleCheckTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private expectedTransferId: string | null = null;
+  private streamingPlayer: Fmp4StreamPlayer | null = null;
+  private streamingPlayerClipId: string | null = null;
+  private lastTransferPatchAt = 0;
   private activeIncomingTransfer: {
     transferId: string;
     clipId: string;
@@ -133,6 +147,7 @@ export class DongWebRtcViewer {
     clipsLoading: false,
     clipsLoadingMore: false,
     activeTransfer: null,
+    streamingClip: null,
     fetchedClipUrls: {},
     fetchedThumbUrls: {},
     ringAlertBanner: null,
@@ -352,10 +367,22 @@ export class DongWebRtcViewer {
 
     this.sessionId = null;
     this.pendingRemoteIce = [];
+    this.expectedTransferId = null;
     this.activeIncomingTransfer = null;
+    this.lastTransferPatchAt = 0;
+    this.disposeStreamingPlayer();
     this.resetClipSyncState();
 
     void this.setTalkActive(false);
+
+    if (this.mediaDc) {
+      try {
+        this.mediaDc.close();
+      } catch {
+        // Ignore
+      }
+      this.mediaDc = null;
+    }
 
     if (this.dc) {
       try {
@@ -381,6 +408,7 @@ export class DongWebRtcViewer {
       remoteStream: null,
       micActive: false,
       activeTransfer: null,
+      streamingClip: null,
       clipsLoading: false,
       clipsLoadingMore: false,
     });
@@ -467,6 +495,8 @@ export class DongWebRtcViewer {
     pc.ondatachannel = (event) => {
       if (event.channel.label === 'dong-control') {
         this.attachDataChannel(event.channel);
+      } else if (event.channel.label === 'dong-media') {
+        this.attachMediaDataChannel(event.channel);
       }
     };
 
@@ -537,22 +567,50 @@ export class DongWebRtcViewer {
     };
 
     channel.onmessage = (event) => {
-      if (typeof event.data === 'string') {
-        try {
-          const parsed = JSON.parse(event.data) as DataChannelEvent;
-          this.handleDataChannelEvent(parsed);
-        } catch {
-          // Ignore invalid JSON
-        }
-        return;
-      }
-
-      if (event.data instanceof ArrayBuffer) {
-        this.handleBinaryChunk(event.data);
-      } else if (event.data instanceof Blob) {
-        void event.data.arrayBuffer().then((buf) => this.handleBinaryChunk(buf));
-      }
+      this.handleDataChannelMessage(event);
     };
+  }
+
+  private attachMediaDataChannel(channel: RTCDataChannel): void {
+    this.mediaDc = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.onmessage = (event) => {
+      this.handleDataChannelMessage(event);
+    };
+  }
+
+  private handleDataChannelMessage(event: MessageEvent): void {
+    if (typeof event.data === 'string') {
+      try {
+        const parsed = JSON.parse(event.data) as DataChannelEvent;
+        this.handleDataChannelEvent(parsed);
+      } catch {
+        // Ignore invalid JSON
+      }
+      return;
+    }
+
+    if (event.data instanceof ArrayBuffer) {
+      this.handleBinaryChunk(event.data);
+    } else if (event.data instanceof Blob) {
+      void event.data.arrayBuffer().then((buf) => this.handleBinaryChunk(buf));
+    }
+  }
+
+  private disposeStreamingPlayer(): void {
+    if (this.streamingPlayer) {
+      this.streamingPlayer.dispose();
+      this.streamingPlayer = null;
+    }
+    this.streamingPlayerClipId = null;
+  }
+
+  releaseStreamingClip(clipId: string): void {
+    if (this.streamingPlayerClipId !== clipId) return;
+    this.disposeStreamingPlayer();
+    if (this.snapshot.streamingClip?.clipId === clipId) {
+      this.patch({ streamingClip: null });
+    }
   }
 
   private sendCommand(cmd: DataChannelCommand): boolean {
@@ -570,7 +628,12 @@ export class DongWebRtcViewer {
     const idSet = new Set(clipIds);
     const nextClipUrls = { ...this.snapshot.fetchedClipUrls };
     const nextThumbUrls = { ...this.snapshot.fetchedThumbUrls };
+    let shouldClearStreaming = false;
     for (const id of idSet) {
+      if (this.streamingPlayerClipId === id) {
+        this.disposeStreamingPlayer();
+        shouldClearStreaming = true;
+      }
       if (nextClipUrls[id]) {
         URL.revokeObjectURL(nextClipUrls[id]);
         delete nextClipUrls[id];
@@ -592,6 +655,10 @@ export class DongWebRtcViewer {
       }
       return true;
     });
+
+    if (shouldClearStreaming && this.snapshot.streamingClip) {
+      this.patch({ streamingClip: null });
+    }
 
     return {
       clips: nextClips,
@@ -778,7 +845,34 @@ export class DongWebRtcViewer {
             : null,
         });
         break;
-      case 'clip_stream_start':
+      case 'clip_stream_start': {
+        if (this.expectedTransferId && ev.transferId !== this.expectedTransferId) {
+          break;
+        }
+        this.disposeStreamingPlayer();
+        this.lastTransferPatchAt = 0;
+
+        let streamingClip: StreamingClipPlayback | null = null;
+        if (ev.format === 'fmp4' && isMseFmp4Supported(ev.mimeType)) {
+          try {
+            const player = new Fmp4StreamPlayer(ev.mimeType, ev.durationMs, () => {
+              if (this.streamingPlayer === player) {
+                this.disposeStreamingPlayer();
+                this.patch({ streamingClip: null });
+              }
+            });
+            this.streamingPlayer = player;
+            this.streamingPlayerClipId = ev.clipId;
+            streamingClip = {
+              clipId: ev.clipId,
+              url: player.url,
+              isManagedMediaSource: player.isManagedMediaSource,
+            };
+          } catch {
+            this.disposeStreamingPlayer();
+          }
+        }
+
         this.activeIncomingTransfer = {
           transferId: ev.transferId,
           clipId: ev.clipId,
@@ -787,6 +881,7 @@ export class DongWebRtcViewer {
           chunks: [],
         };
         this.patch({
+          streamingClip,
           activeTransfer: {
             transferId: ev.transferId,
             clipId: ev.clipId,
@@ -795,15 +890,23 @@ export class DongWebRtcViewer {
           },
         });
         break;
+      }
       case 'clip_stream_end': {
         const transfer = this.activeIncomingTransfer;
         if (transfer && transfer.transferId === ev.transferId) {
+          if (this.expectedTransferId === ev.transferId) {
+            this.expectedTransferId = null;
+          }
+          if (this.streamingPlayer && this.streamingPlayerClipId === transfer.clipId) {
+            this.streamingPlayer.end();
+          }
           const blob = new Blob(transfer.chunks, { type: 'video/mp4' });
           const objectUrl = URL.createObjectURL(blob);
           const prevUrl = this.snapshot.fetchedClipUrls[transfer.clipId];
           if (prevUrl) URL.revokeObjectURL(prevUrl);
 
           this.activeIncomingTransfer = null;
+          this.lastTransferPatchAt = 0;
           this.patch({
             activeTransfer: null,
             fetchedClipUrls: {
@@ -815,9 +918,16 @@ export class DongWebRtcViewer {
         break;
       }
       case 'clip_stream_error':
+        if (this.expectedTransferId && ev.transferId !== this.expectedTransferId) {
+          break;
+        }
+        this.expectedTransferId = null;
         this.activeIncomingTransfer = null;
+        this.lastTransferPatchAt = 0;
+        this.disposeStreamingPlayer();
         this.patch({
           activeTransfer: null,
+          streamingClip: null,
           errorMessage: ev.error,
         });
         break;
@@ -834,14 +944,30 @@ export class DongWebRtcViewer {
     if (!transfer) return;
     transfer.chunks.push(buf);
     transfer.receivedBytes += buf.byteLength;
-    this.patch({
-      activeTransfer: {
-        transferId: transfer.transferId,
-        clipId: transfer.clipId,
-        receivedBytes: transfer.receivedBytes,
-        totalBytes: transfer.totalBytes,
-      },
-    });
+
+    if (this.streamingPlayer && this.streamingPlayerClipId === transfer.clipId) {
+      this.streamingPlayer.append(buf);
+    }
+
+    const now = performance.now();
+    const isFirstChunk = this.lastTransferPatchAt === 0;
+    const isComplete =
+      transfer.totalBytes > 0 && transfer.receivedBytes >= transfer.totalBytes;
+    if (
+      isFirstChunk ||
+      isComplete ||
+      now - this.lastTransferPatchAt >= TRANSFER_PROGRESS_THROTTLE_MS
+    ) {
+      this.lastTransferPatchAt = now;
+      this.patch({
+        activeTransfer: {
+          transferId: transfer.transferId,
+          clipId: transfer.clipId,
+          receivedBytes: transfer.receivedBytes,
+          totalBytes: transfer.totalBytes,
+        },
+      });
+    }
   }
 
   async setTalkActive(speaking: boolean): Promise<void> {
@@ -1000,8 +1126,19 @@ export class DongWebRtcViewer {
       });
       this.activeIncomingTransfer = null;
     }
+    this.disposeStreamingPlayer();
+    this.lastTransferPatchAt = 0;
+    if (this.snapshot.streamingClip) {
+      this.patch({ streamingClip: null, activeTransfer: null });
+    }
     const transferId = generateRandomHex(6);
-    this.sendCommand({ type: 'stream_clip', transferId, clipId });
+    this.expectedTransferId = transferId;
+    this.sendCommand({
+      type: 'stream_clip',
+      transferId,
+      clipId,
+      useMediaChannel: this.mediaDc?.readyState === 'open',
+    });
   }
 
   deleteClip(clipId: string): void {

@@ -135,6 +135,7 @@ export default function App() {
               onLoadMore={() => dongViewer.loadMoreClips()}
               onRequestThumbnails={(ids) => dongViewer.requestThumbnails(ids)}
               onSelectClip={(id) => dongViewer.requestClipStream(id)}
+              onReleaseStreamingClip={(id) => dongViewer.releaseStreamingClip(id)}
               onDeleteClip={(id) => dongViewer.deleteClip(id)}
             />
           </div>

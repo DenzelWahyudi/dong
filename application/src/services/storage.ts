@@ -148,6 +148,10 @@ export function getClipMp4File(filename: string): File {
   return new File(RECORDINGS_DIR, filename);
 }
 
+export function getClipMp4NativePath(filename: string): string {
+  return uriToNativePath(getClipMp4File(filename).uri);
+}
+
 export function getClipThumbnailFile(filename: string): File {
   ensureDirectories();
   return new File(RECORDINGS_DIR, filename);
@@ -337,6 +341,8 @@ export async function getClipThumbnailBase64(
   }
 }
 
+const FALLBACK_READ_BUFFER_BYTES = 256 * 1024;
+
 export async function streamClipFileChunks(
   clip: ClipMetadata,
   chunkSizeBytes: number,
@@ -344,19 +350,39 @@ export async function streamClipFileChunks(
   isCancelled: () => boolean,
 ): Promise<void> {
   const mp4File = getClipMp4File(clip.filename);
-  if (!mp4File.exists) {
-    throw new Error('Clip file not found on device.');
-  }
   const handle = mp4File.open(FileMode.ReadOnly);
+  const readSize = Math.max(chunkSizeBytes, FALLBACK_READ_BUFFER_BYTES);
+  let pendingRead: Promise<Uint8Array> | null = handle.readBytes(readSize);
+
   try {
-    while (!isCancelled()) {
-      const chunk = await handle.readBytes(chunkSizeBytes);
-      if (!chunk || chunk.byteLength === 0) {
+    while (pendingRead && !isCancelled()) {
+      const buffer = await pendingRead;
+      pendingRead = null;
+      if (!buffer || buffer.byteLength === 0) {
         break;
       }
-      await onChunk(chunk);
+
+      // Prefetch the next disk block while sending slices from the current block.
+      if (buffer.byteLength === readSize && !isCancelled()) {
+        pendingRead = handle.readBytes(readSize);
+      }
+
+      for (let offset = 0; offset < buffer.byteLength; offset += chunkSizeBytes) {
+        if (isCancelled()) {
+          break;
+        }
+        const end = Math.min(offset + chunkSizeBytes, buffer.byteLength);
+        const slice =
+          offset === 0 && end === buffer.byteLength
+            ? buffer
+            : buffer.subarray(offset, end);
+        await onChunk(slice);
+      }
     }
   } finally {
+    if (pendingRead) {
+      await pendingRead.catch(() => undefined);
+    }
     handle.close();
   }
 }

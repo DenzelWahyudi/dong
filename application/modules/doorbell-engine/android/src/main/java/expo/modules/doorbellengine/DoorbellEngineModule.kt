@@ -21,6 +21,22 @@ class DoorbellEngineModule : Module() {
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var lastNetworkSnapshot: Triple<Boolean, String, Boolean>? = null
 
+  private val clipStreamer = DoorbellFmp4Streamer { event ->
+    try {
+      sendEvent(
+        "onClipStreamFinished",
+        mapOf(
+          "event" to event.event,
+          "transferId" to event.transferId,
+          "clipId" to event.clipId,
+          "error" to event.error
+        )
+      )
+    } catch (_: Throwable) {
+      // Ignore event emission if the React runtime is reloading or unavailable
+    }
+  }
+
   private val motionDetector = DoorbellMotionDetector { score, timestamp ->
     try {
       sendEvent(
@@ -38,7 +54,7 @@ class DoorbellEngineModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DoorbellEngine")
 
-    Events("onMotionDetected", "onNetworkChanged")
+    Events("onMotionDetected", "onNetworkChanged", "onClipStreamFinished")
 
     OnCreate {
       DoorbellFrameCoordinator.registerProcessor()
@@ -47,6 +63,7 @@ class DoorbellEngineModule : Module() {
     }
 
     OnDestroy {
+      clipStreamer.cancelAll()
       unregisterNetworkCallback()
       DoorbellFrameCoordinator.detachVideoTrack()
     }
@@ -92,8 +109,34 @@ class DoorbellEngineModule : Module() {
         "thumbnailPath" to result.thumbnailPath,
         "trigger" to result.trigger,
         "durationMs" to result.durationMs,
-        "sizeBytes" to result.sizeBytes
+        "sizeBytes" to result.sizeBytes,
+        "mimeType" to result.mimeType
       )
+    }
+
+    Function("startClipStream") { pcId: Int, dcReactTag: String, mp4Path: String, transferId: String, clipId: String, mimeType: String, durationMs: Double, chunkSizeBytes: Int ->
+      val reactCtx = appContext.reactContext as? ReactContext ?: return@Function false
+      val webrtc = reactCtx.getNativeModule(WebRTCModule::class.java) ?: return@Function false
+      clipStreamer.startStream(
+        webrtc = webrtc,
+        pcId = pcId,
+        dcReactTag = dcReactTag,
+        mp4Path = mp4Path,
+        transferId = transferId,
+        clipId = clipId,
+        mimeType = mimeType,
+        durationMs = durationMs.toLong().coerceAtLeast(0L),
+        requestedChunkSize = chunkSizeBytes
+      )
+      true
+    }
+
+    Function("cancelClipStream") { transferId: String ->
+      clipStreamer.cancel(transferId)
+    }
+
+    AsyncFunction("cancelAllClipStreams") {
+      clipStreamer.cancelAll()
     }
 
     AsyncFunction("getDeviceTelemetry") {

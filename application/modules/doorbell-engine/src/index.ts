@@ -17,6 +17,7 @@ export interface RecordingResult {
   trigger: string;
   durationMs: number;
   sizeBytes: number;
+  mimeType?: string;
 }
 
 export interface DeviceTelemetry {
@@ -24,6 +25,13 @@ export interface DeviceTelemetry {
   isCharging: boolean;
   freeStorageBytes: number;
   totalStorageBytes: number;
+}
+
+export interface ClipStreamFinishedEvent {
+  event: 'end' | 'error' | 'cancelled';
+  transferId: string;
+  clipId: string;
+  error: string;
 }
 
 export type LockTaskModeState = 'none' | 'locked' | 'pinned';
@@ -43,6 +51,18 @@ interface NativeDoorbellEngineModule {
   setSpeakerphoneEnabled(enabled: boolean): void;
   startRecording(mp4Path: string, thumbnailPath: string, trigger: string): Promise<void>;
   stopRecording(): Promise<RecordingResult | null>;
+  startClipStream(
+    pcId: number,
+    dcReactTag: string,
+    mp4Path: string,
+    transferId: string,
+    clipId: string,
+    mimeType: string,
+    durationMs: number,
+    chunkSizeBytes: number,
+  ): boolean;
+  cancelClipStream(transferId: string): void;
+  cancelAllClipStreams(): Promise<void>;
   getDeviceTelemetry(): Promise<DeviceTelemetry>;
   enterKioskMode(forcePrompt: boolean): Promise<KioskStatus>;
   exitKioskMode(): Promise<KioskStatus>;
@@ -119,6 +139,48 @@ export function addMotionListener(
   listener: (event: MotionDetectedEvent) => void,
 ): EventSubscription | null {
   return NativeModule?.addListener('onMotionDetected', listener) ?? null;
+}
+
+export function hasNativeClipStreamer(): boolean {
+  return typeof NativeModule?.startClipStream === 'function';
+}
+
+export function startClipStream(
+  pcId: number,
+  dcReactTag: string,
+  mp4Path: string,
+  transferId: string,
+  clipId: string,
+  mimeType: string,
+  durationMs: number,
+  chunkSizeBytes: number,
+): boolean {
+  return (
+    NativeModule?.startClipStream?.(
+      pcId,
+      dcReactTag,
+      mp4Path,
+      transferId,
+      clipId,
+      mimeType,
+      durationMs,
+      chunkSizeBytes,
+    ) ?? false
+  );
+}
+
+export function cancelClipStream(transferId: string): void {
+  NativeModule?.cancelClipStream?.(transferId);
+}
+
+export async function cancelAllClipStreams(): Promise<void> {
+  await NativeModule?.cancelAllClipStreams?.();
+}
+
+export function addClipStreamFinishedListener(
+  listener: (event: ClipStreamFinishedEvent) => void,
+): EventSubscription | null {
+  return NativeModule?.addListener('onClipStreamFinished', listener) ?? null;
 }
 
 export function addNetworkListener(

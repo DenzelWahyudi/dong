@@ -9,7 +9,6 @@ import android.graphics.YuvImage
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.util.Log
 import org.webrtc.VideoFrame
 import java.io.ByteArrayOutputStream
@@ -26,7 +25,8 @@ data class RecordingSummary(
   val thumbnailPath: String,
   val trigger: String,
   val durationMs: Long,
-  val sizeBytes: Long
+  val sizeBytes: Long,
+  val mimeType: String
 )
 
 class DoorbellMp4Recorder {
@@ -36,8 +36,10 @@ class DoorbellMp4Recorder {
     private const val AUDIO_MIME = MediaFormat.MIMETYPE_AUDIO_AAC
     private const val VIDEO_BITRATE = 1_200_000
     private const val VIDEO_FPS = 20
+    private const val VIDEO_KEYFRAME_INTERVAL_SEC = 1
     private const val AUDIO_BITRATE = 64_000
     private const val AUDIO_WAIT_TIMEOUT_MS = 450L
+    private const val MAX_PENDING_PACKETS = 120
 
     fun saveJpegThumbnail(i420: VideoFrame.I420Buffer, rotation: Int, outputPath: String): Boolean {
       return try {
@@ -100,16 +102,20 @@ class DoorbellMp4Recorder {
   private data class PendingPacket(
     val isVideo: Boolean,
     val bytes: ByteArray,
-    val info: MediaCodec.BufferInfo
+    val ptsUs: Long,
+    val isSync: Boolean
   )
 
   private val executor = Executors.newSingleThreadExecutor()
   private val active = AtomicBoolean(false)
-  private val muxerStarted = AtomicBoolean(false)
   private val thumbnailWritten = AtomicBoolean(false)
   private val pendingVideoFrames = AtomicInteger(0)
 
   private val pendingPackets = ArrayDeque<PendingPacket>()
+  private val currentVideoSamples = ArrayList<Fmp4Sample>()
+  private val currentAudioSamples = ArrayList<Fmp4Sample>()
+  private val videoMfraEntries = ArrayList<MfraEntry>()
+  private val audioMfraEntries = ArrayList<MfraEntry>()
 
   private var mp4Path: String = ""
   private var thumbnailPath: String = ""
@@ -120,14 +126,29 @@ class DoorbellMp4Recorder {
 
   private var videoEncoder: MediaCodec? = null
   private var audioEncoder: MediaCodec? = null
-  private var mediaMuxer: MediaMuxer? = null
+  private var outputStream: FileOutputStream? = null
 
-  private var videoTrackIndex = -1
-  private var audioTrackIndex = -1
   private var configuredWidth = 0
   private var configuredHeight = 0
+  private var configuredRotation = 0
   private var audioSampleRate = 48000
   private var audioChannels = 1
+
+  private var videoSpsList: List<ByteArray> = emptyList()
+  private var videoPpsList: List<ByteArray> = emptyList()
+  private var audioAsc: ByteArray? = null
+  private var audioDisabled = false
+  private var initWritten = false
+  private var hasAudioTrack = false
+  private var codecMimeType = "video/mp4"
+
+  private var originUs = Long.MIN_VALUE
+  private var seqNumber = 1
+  private var fileOffset = 0L
+  private var videoBaseDtsTicks = 0L
+  private var audioBaseDtsTicks = 0L
+  private var lastVideoDurationTicks = (DoorbellIsoBmff.VIDEO_TIMESCALE / VIDEO_FPS.toLong()).coerceAtLeast(1L)
+  private var lastAudioDurationTicks = DoorbellIsoBmff.AAC_SAMPLES_PER_FRAME
 
   fun start(mp4Path: String, thumbnailPath: String, trigger: String) {
     if (!active.compareAndSet(false, true)) {
@@ -143,14 +164,32 @@ class DoorbellMp4Recorder {
     this.startedAtMs = System.currentTimeMillis()
     this.videoFormatReadyAtMs = 0L
     this.basePtsUs = -1L
-    this.videoTrackIndex = -1
-    this.audioTrackIndex = -1
     this.configuredWidth = 0
     this.configuredHeight = 0
-    this.muxerStarted.set(false)
+    this.configuredRotation = 0
+    this.audioSampleRate = 48000
+    this.audioChannels = 1
+    this.videoSpsList = emptyList()
+    this.videoPpsList = emptyList()
+    this.audioAsc = null
+    this.audioDisabled = false
+    this.initWritten = false
+    this.hasAudioTrack = false
+    this.codecMimeType = "video/mp4"
+    this.originUs = Long.MIN_VALUE
+    this.seqNumber = 1
+    this.fileOffset = 0L
+    this.videoBaseDtsTicks = 0L
+    this.audioBaseDtsTicks = 0L
+    this.lastVideoDurationTicks = (DoorbellIsoBmff.VIDEO_TIMESCALE / VIDEO_FPS.toLong()).coerceAtLeast(1L)
+    this.lastAudioDurationTicks = DoorbellIsoBmff.AAC_SAMPLES_PER_FRAME
     this.thumbnailWritten.set(false)
     this.pendingVideoFrames.set(0)
     this.pendingPackets.clear()
+    this.currentVideoSamples.clear()
+    this.currentAudioSamples.clear()
+    this.videoMfraEntries.clear()
+    this.audioMfraEntries.clear()
 
     DoorbellAudioBridge.setSampleListener { data, sampleRate, channels, timestampUs ->
       if (!active.get()) return@setSampleListener
@@ -202,12 +241,13 @@ class DoorbellMp4Recorder {
   }
 
   private fun ensureInitialized(width: Int, height: Int, rotation: Int) {
-    if (mediaMuxer != null) return
+    if (videoEncoder != null) return
 
     val evenW = (width and 1.inv()).coerceAtLeast(16)
     val evenH = (height and 1.inv()).coerceAtLeast(16)
     configuredWidth = evenW
     configuredHeight = evenH
+    configuredRotation = ((rotation % 360) + 360) % 360
 
     val vFormat = MediaFormat.createVideoFormat(VIDEO_MIME, evenW, evenH).apply {
       setInteger(
@@ -216,24 +256,17 @@ class DoorbellMp4Recorder {
       )
       setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
       setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
-      setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+      setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, VIDEO_KEYFRAME_INTERVAL_SEC)
     }
 
     val vCodec = MediaCodec.createEncoderByType(VIDEO_MIME)
     vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
     vCodec.start()
     videoEncoder = vCodec
-
-    val muxer = MediaMuxer(mp4Path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-    val normalizedRotation = ((rotation % 360) + 360) % 360
-    if (normalizedRotation == 0 || normalizedRotation == 90 || normalizedRotation == 180 || normalizedRotation == 270) {
-      muxer.setOrientationHint(normalizedRotation)
-    }
-    mediaMuxer = muxer
   }
 
   private fun ensureAudioEncoder(sampleRate: Int, channels: Int) {
-    if (audioEncoder != null || mediaMuxer == null || muxerStarted.get()) return
+    if (audioEncoder != null || videoEncoder == null || initWritten || audioDisabled) return
     audioSampleRate = sampleRate
     audioChannels = channels.coerceIn(1, 2)
 
@@ -249,52 +282,191 @@ class DoorbellMp4Recorder {
     audioEncoder = aCodec
   }
 
-  private fun maybeStartMuxer(forceStart: Boolean = false) {
-    if (muxerStarted.get()) return
-    val muxer = mediaMuxer ?: return
-    if (videoTrackIndex < 0) return
+  private fun readFormatBuffer(format: MediaFormat, key: String): ByteArray? {
+    if (!format.containsKey(key)) return null
+    val buf = format.getByteBuffer(key) ?: return null
+    val dup = buf.duplicate()
+    val bytes = ByteArray(dup.remaining())
+    dup.get(bytes)
+    return bytes
+  }
 
-    val audioReady = audioTrackIndex >= 0
+  private fun captureVideoCsd(bytes: ByteArray) {
+    if (videoSpsList.isNotEmpty() && videoPpsList.isNotEmpty()) return
+    val nalus = DoorbellIsoBmff.splitAnnexBNalus(bytes)
+    val sps = nalus.filter { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
+    val pps = nalus.filter { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+    if (sps.isNotEmpty()) videoSpsList = sps
+    if (pps.isNotEmpty()) videoPpsList = pps
+    if (videoSpsList.isNotEmpty() && videoPpsList.isNotEmpty() && videoFormatReadyAtMs == 0L) {
+      videoFormatReadyAtMs = System.currentTimeMillis()
+    }
+  }
+
+  private fun captureVideoFormat(format: MediaFormat) {
+    val csd0 = readFormatBuffer(format, "csd-0")
+    val csd1 = readFormatBuffer(format, "csd-1")
+    val combined = ArrayList<ByteArray>()
+    if (csd0 != null) combined.addAll(DoorbellIsoBmff.splitAnnexBNalus(csd0))
+    if (csd1 != null) combined.addAll(DoorbellIsoBmff.splitAnnexBNalus(csd1))
+    val sps = combined.filter { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7 }
+    val pps = combined.filter { it.isNotEmpty() && (it[0].toInt() and 0x1F) == 8 }
+    if (sps.isNotEmpty()) videoSpsList = sps
+    if (pps.isNotEmpty()) videoPpsList = pps
+    if (videoSpsList.isNotEmpty() && videoPpsList.isNotEmpty() && videoFormatReadyAtMs == 0L) {
+      videoFormatReadyAtMs = System.currentTimeMillis()
+    }
+  }
+
+  private fun captureAudioFormat(format: MediaFormat) {
+    if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+      audioSampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+    }
+    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+      audioChannels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+    }
+    val asc = readFormatBuffer(format, "csd-0")
+    if (asc != null && asc.isNotEmpty()) {
+      audioAsc = asc
+    }
+  }
+
+  private fun maybeWriteInitSegment(forceStart: Boolean = false) {
+    if (initWritten) return
+    if (videoSpsList.isEmpty() || videoPpsList.isEmpty()) return
+
+    val currentAsc = audioAsc
     val timedOutWaitingAudio = videoFormatReadyAtMs > 0L &&
       (System.currentTimeMillis() - videoFormatReadyAtMs >= AUDIO_WAIT_TIMEOUT_MS)
 
-    if (audioReady || (forceStart && audioEncoder == null) || (timedOutWaitingAudio && audioEncoder == null)) {
-      muxer.start()
-      muxerStarted.set(true)
-      flushPendingPackets(muxer)
+    val readyWithoutAudio = (forceStart || timedOutWaitingAudio) && currentAsc == null
+    if (currentAsc == null && !readyWithoutAudio) {
+      return
     }
-  }
+    if (readyWithoutAudio) {
+      audioDisabled = true
+    }
 
-  private fun flushPendingPackets(muxer: MediaMuxer) {
+    val finalAsc = if (audioDisabled) null else currentAsc
+    hasAudioTrack = finalAsc != null && finalAsc.isNotEmpty()
+    codecMimeType = DoorbellIsoBmff.buildMimeType(videoSpsList, finalAsc)
+
+    val initBytes = DoorbellIsoBmff.buildInitSegment(
+      width = configuredWidth,
+      height = configuredHeight,
+      rotation = configuredRotation,
+      spsList = videoSpsList,
+      ppsList = videoPpsList,
+      audioSampleRate = audioSampleRate,
+      audioChannels = audioChannels,
+      audioBitrate = AUDIO_BITRATE,
+      audioAsc = finalAsc
+    )
+
+    val fos = FileOutputStream(mp4Path, false)
+    fos.write(initBytes)
+    fos.flush()
+    outputStream = fos
+    fileOffset = initBytes.size.toLong()
+    initWritten = true
+
     while (pendingPackets.isNotEmpty()) {
       val pkt = pendingPackets.removeFirst()
-      val trackIdx = if (pkt.isVideo) videoTrackIndex else audioTrackIndex
-      if (trackIdx >= 0) {
-        val buf = ByteBuffer.wrap(pkt.bytes)
-        muxer.writeSampleData(trackIdx, buf, pkt.info)
+      if (pkt.isVideo) {
+        appendVideoSample(pkt.bytes, pkt.ptsUs, pkt.isSync)
+      } else {
+        appendAudioSample(pkt.bytes, pkt.ptsUs)
       }
     }
   }
 
-  private fun writeOrBufferPacket(isVideo: Boolean, outBuf: ByteBuffer, info: MediaCodec.BufferInfo) {
-    val muxer = mediaMuxer ?: return
-    val bytes = ByteArray(info.size)
+  private fun bufferOrAppendPacket(
+    isVideo: Boolean,
+    outBuf: ByteBuffer,
+    info: MediaCodec.BufferInfo
+  ) {
+    val raw = ByteArray(info.size)
     outBuf.position(info.offset)
     outBuf.limit(info.offset + info.size)
-    outBuf.get(bytes)
+    outBuf.get(raw)
 
-    val clonedInfo = MediaCodec.BufferInfo().apply {
-      set(0, bytes.size, info.presentationTimeUs, info.flags)
-    }
+    val isSync = isVideo && (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+    val ptsUs = info.presentationTimeUs.coerceAtLeast(0L)
 
-    if (muxerStarted.get()) {
-      val trackIdx = if (isVideo) videoTrackIndex else audioTrackIndex
-      if (trackIdx >= 0) {
-        muxer.writeSampleData(trackIdx, ByteBuffer.wrap(bytes), clonedInfo)
+    if (initWritten) {
+      if (isVideo) {
+        appendVideoSample(raw, ptsUs, isSync)
+      } else {
+        appendAudioSample(raw, ptsUs)
       }
-    } else if (pendingPackets.size < 45) {
-      pendingPackets.addLast(PendingPacket(isVideo, bytes, clonedInfo))
+    } else if (pendingPackets.size < MAX_PENDING_PACKETS) {
+      pendingPackets.addLast(PendingPacket(isVideo, raw, ptsUs, isSync))
     }
+  }
+
+  private fun appendVideoSample(raw: ByteArray, ptsUs: Long, isSync: Boolean) {
+    val avcc = DoorbellIsoBmff.normalizeVideoSampleToAvcc(raw)
+    if (avcc.isEmpty()) return
+
+    if (originUs == Long.MIN_VALUE) {
+      if (!isSync) return
+      originUs = ptsUs
+      currentAudioSamples.removeAll { it.ptsUs < originUs }
+    } else if (isSync && currentVideoSamples.isNotEmpty()) {
+      flushCurrentFragment(nextVideoPtsUs = ptsUs)
+    }
+
+    currentVideoSamples.add(Fmp4Sample(avcc, ptsUs, isSync))
+  }
+
+  private fun appendAudioSample(raw: ByteArray, ptsUs: Long) {
+    if (!hasAudioTrack) return
+    val aac = DoorbellIsoBmff.stripAdtsHeaderIfPresent(raw)
+    if (aac.isEmpty()) return
+    if (originUs != Long.MIN_VALUE && ptsUs < originUs) return
+    currentAudioSamples.add(Fmp4Sample(aac, ptsUs, true))
+  }
+
+  private fun flushCurrentFragment(nextVideoPtsUs: Long?) {
+    val fos = outputStream ?: return
+    if (originUs == Long.MIN_VALUE) return
+    if (currentVideoSamples.isEmpty() && currentAudioSamples.isEmpty()) return
+
+    val frag = DoorbellIsoBmff.buildMediaSegment(
+      seqNumber = seqNumber,
+      originUs = originUs,
+      videoSamples = currentVideoSamples,
+      audioSamples = currentAudioSamples,
+      videoBaseDtsTicks = videoBaseDtsTicks,
+      audioBaseDtsTicks = audioBaseDtsTicks,
+      nextVideoPtsUs = nextVideoPtsUs,
+      fallbackVideoDurationTicks = lastVideoDurationTicks,
+      audioSampleRate = audioSampleRate,
+      fallbackAudioDurationTicks = lastAudioDurationTicks
+    )
+
+    val moofOffset = fileOffset
+    if (frag.hasVideo) {
+      videoMfraEntries.add(MfraEntry(frag.videoStartDtsTicks, moofOffset, trafNumber = 1))
+    }
+    if (frag.hasAudio) {
+      audioMfraEntries.add(
+        MfraEntry(frag.audioStartDtsTicks, moofOffset, trafNumber = if (frag.hasVideo) 2 else 1)
+      )
+    }
+
+    // Flush once per ~1s fragment so power loss preserves all completed segments.
+    fos.write(frag.bytes)
+    fos.flush()
+    fileOffset += frag.bytes.size.toLong()
+
+    seqNumber += 1
+    videoBaseDtsTicks = frag.nextVideoDtsTicks
+    audioBaseDtsTicks = frag.nextAudioDtsTicks
+    lastVideoDurationTicks = frag.lastVideoDurationTicks
+    lastAudioDurationTicks = frag.lastAudioDurationTicks
+    currentVideoSamples.clear()
+    currentAudioSamples.clear()
   }
 
   private fun encodeVideoFrame(frame: VideoFrame) {
@@ -324,15 +496,15 @@ class DoorbellMp4Recorder {
       }
 
       drainVideoEncoder(false)
-      maybeStartMuxer()
+      maybeWriteInitSegment()
     } finally {
       i420.release()
     }
   }
 
   private fun handleAudioChunk(data: ByteArray, sampleRate: Int, channels: Int, timestampUs: Long) {
-    if (mediaMuxer == null) return
-    if (audioEncoder == null && !muxerStarted.get()) {
+    if (videoEncoder == null || audioDisabled) return
+    if (audioEncoder == null && !initWritten) {
       ensureAudioEncoder(sampleRate, channels)
     }
     val encoder = audioEncoder ?: return
@@ -349,12 +521,11 @@ class DoorbellMp4Recorder {
       offset += len
     }
     drainAudioEncoder(false)
-    maybeStartMuxer()
+    maybeWriteInitSegment()
   }
 
   private fun drainVideoEncoder(endOfStream: Boolean) {
     val encoder = videoEncoder ?: return
-    val muxer = mediaMuxer ?: return
     val info = MediaCodec.BufferInfo()
 
     if (endOfStream) {
@@ -372,15 +543,21 @@ class DoorbellMp4Recorder {
       if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
         break
       } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-        if (videoTrackIndex < 0) {
-          videoTrackIndex = muxer.addTrack(encoder.outputFormat)
-          videoFormatReadyAtMs = System.currentTimeMillis()
-          maybeStartMuxer()
-        }
+        captureVideoFormat(encoder.outputFormat)
+        maybeWriteInitSegment()
       } else if (outIdx >= 0) {
         val outBuf = encoder.getOutputBuffer(outIdx)
-        if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-          writeOrBufferPacket(true, outBuf, info)
+        if (outBuf != null && info.size > 0) {
+          if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+            val csd = ByteArray(info.size)
+            outBuf.position(info.offset)
+            outBuf.limit(info.offset + info.size)
+            outBuf.get(csd)
+            captureVideoCsd(csd)
+            maybeWriteInitSegment()
+          } else {
+            bufferOrAppendPacket(true, outBuf, info)
+          }
         }
         encoder.releaseOutputBuffer(outIdx, false)
         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -390,7 +567,6 @@ class DoorbellMp4Recorder {
 
   private fun drainAudioEncoder(endOfStream: Boolean) {
     val encoder = audioEncoder ?: return
-    val muxer = mediaMuxer ?: return
     val info = MediaCodec.BufferInfo()
 
     if (endOfStream) {
@@ -408,14 +584,23 @@ class DoorbellMp4Recorder {
       if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
         break
       } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-        if (audioTrackIndex < 0) {
-          audioTrackIndex = muxer.addTrack(encoder.outputFormat)
-          maybeStartMuxer()
-        }
+        captureAudioFormat(encoder.outputFormat)
+        maybeWriteInitSegment()
       } else if (outIdx >= 0) {
         val outBuf = encoder.getOutputBuffer(outIdx)
-        if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-          writeOrBufferPacket(false, outBuf, info)
+        if (outBuf != null && info.size > 0) {
+          if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+            if (audioAsc == null) {
+              val csd = ByteArray(info.size)
+              outBuf.position(info.offset)
+              outBuf.limit(info.offset + info.size)
+              outBuf.get(csd)
+              if (csd.isNotEmpty()) audioAsc = csd
+            }
+            maybeWriteInitSegment()
+          } else {
+            bufferOrAppendPacket(false, outBuf, info)
+          }
         }
         encoder.releaseOutputBuffer(outIdx, false)
         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -428,9 +613,16 @@ class DoorbellMp4Recorder {
     try {
       drainVideoEncoder(true)
       drainAudioEncoder(true)
-      maybeStartMuxer(forceStart = true)
+      maybeWriteInitSegment(forceStart = true)
+      if (initWritten) {
+        flushCurrentFragment(nextVideoPtsUs = null)
+        val mfra = DoorbellIsoBmff.buildMfraBox(videoMfraEntries, audioMfraEntries)
+        outputStream?.write(mfra)
+        outputStream?.flush()
+        fileOffset += mfra.size.toLong()
+      }
     } catch (t: Throwable) {
-      Log.w(TAG, "Error draining encoders on stop: ${t.message}")
+      Log.w(TAG, "Error finalizing fMP4 recording: ${t.message}")
     }
 
     try {
@@ -450,20 +642,17 @@ class DoorbellMp4Recorder {
     audioEncoder = null
 
     try {
-      if (muxerStarted.get()) {
-        mediaMuxer?.stop()
-      }
-    } catch (t: Throwable) {
-      Log.w(TAG, "Error stopping muxer: ${t.message}")
-    }
-    try {
-      mediaMuxer?.release()
+      outputStream?.close()
     } catch (_: Throwable) {}
-    mediaMuxer = null
+    outputStream = null
     pendingPackets.clear()
+    currentVideoSamples.clear()
+    currentAudioSamples.clear()
+    videoMfraEntries.clear()
+    audioMfraEntries.clear()
 
     val mp4File = File(mp4Path)
-    if (!mp4File.exists() || mp4File.length() < 1024L) {
+    if (!initWritten || !mp4File.exists() || mp4File.length() < 1024L) {
       mp4File.delete()
       File(thumbnailPath).delete()
       return null
@@ -474,7 +663,8 @@ class DoorbellMp4Recorder {
       thumbnailPath = thumbnailPath,
       trigger = triggerName,
       durationMs = durationMs,
-      sizeBytes = mp4File.length()
+      sizeBytes = mp4File.length(),
+      mimeType = codecMimeType
     )
   }
 

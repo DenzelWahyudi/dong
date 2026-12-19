@@ -37,6 +37,7 @@ export interface ClipMetadata {
   createdAt: number;
   durationMs: number;
   sizeBytes: number;
+  mimeType?: string;
 }
 
 export interface DeviceTelemetrySnapshot {
@@ -101,7 +102,12 @@ export type DataChannelCommand =
       limit?: number;
     }
   | { type: 'get_thumbnails'; clipIds: string[] }
-  | { type: 'stream_clip'; transferId: string; clipId: string }
+  | {
+      type: 'stream_clip';
+      transferId: string;
+      clipId: string;
+      useMediaChannel?: boolean;
+    }
   | { type: 'cancel_stream'; transferId: string }
   | { type: 'delete_clip'; clipId: string }
   | { type: 'start_manual_record' }
@@ -143,6 +149,8 @@ export type DataChannelEvent =
       clipId: string;
       totalBytes: number;
       mimeType: string;
+      format?: 'mp4' | 'fmp4';
+      durationMs?: number;
     }
   | { type: 'clip_stream_end'; transferId: string; clipId: string }
   | { type: 'clip_stream_error'; transferId: string; clipId: string; error: string }

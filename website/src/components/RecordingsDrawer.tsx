@@ -20,6 +20,7 @@ interface RecordingsDrawerProps {
   onLoadMore: () => void;
   onRequestThumbnails: (clipIds: string[]) => void;
   onSelectClip: (clipId: string) => void;
+  onReleaseStreamingClip: (clipId: string) => void;
   onDeleteClip: (clipId: string) => void;
 }
 
@@ -160,6 +161,7 @@ export function RecordingsDrawer({
   onLoadMore,
   onRequestThumbnails,
   onSelectClip,
+  onReleaseStreamingClip,
   onDeleteClip,
 }: RecordingsDrawerProps) {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
@@ -293,7 +295,37 @@ export function RecordingsDrawer({
     [selectedClipId, snapshot.clips],
   );
 
-  const activeClipUrl = activeClip ? snapshot.fetchedClipUrls[activeClip.id] : undefined;
+  const activeClipDownloadUrl = activeClip
+    ? snapshot.fetchedClipUrls[activeClip.id]
+    : undefined;
+  const activeStreamingClip =
+    activeClip && snapshot.streamingClip?.clipId === activeClip.id
+      ? snapshot.streamingClip
+      : null;
+  const activeClipUrl = activeStreamingClip?.url ?? activeClipDownloadUrl;
+  const activeIsTransferring = Boolean(
+    activeClip && snapshot.activeTransfer?.clipId === activeClip.id,
+  );
+  const activeProgressPct =
+    activeIsTransferring &&
+    snapshot.activeTransfer &&
+    snapshot.activeTransfer.totalBytes > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (snapshot.activeTransfer.receivedBytes /
+              snapshot.activeTransfer.totalBytes) *
+              100,
+          ),
+        )
+      : 0;
+
+  const handleCloseModal = useCallback(() => {
+    if (activeClip && snapshot.fetchedClipUrls[activeClip.id]) {
+      onReleaseStreamingClip(activeClip.id);
+    }
+    setSelectedClipId(null);
+  }, [activeClip, onReleaseStreamingClip, snapshot.fetchedClipUrls]);
 
   const handleOpenClip = useCallback(
     (clip: ClipMetadata) => {
@@ -467,19 +499,23 @@ export function RecordingsDrawer({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedClipId(null)}
+                onClick={handleCloseModal}
                 className="shrink-0 rounded-full border border-zinc-800 p-1.5 text-zinc-400 hover:text-white">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex justify-center bg-black">
+            <div className="relative flex justify-center bg-black">
               {activeClipUrl ? (
                 <video
+                  key={activeClip.id}
                   src={activeClipUrl}
                   controls
                   autoPlay
                   playsInline
+                  disableRemotePlayback={Boolean(
+                    activeStreamingClip?.isManagedMediaSource,
+                  )}
                   className="max-h-[70dvh] w-full object-contain"
                 />
               ) : (
@@ -488,7 +524,7 @@ export function RecordingsDrawer({
                   <p className="text-sm font-medium text-zinc-200">
                     Fetching MP4 directly from smartphone storage…
                   </p>
-                  {snapshot.activeTransfer?.clipId === activeClip.id && (
+                  {activeIsTransferring && snapshot.activeTransfer && (
                     <p className="font-mono-tech text-xs text-[#D4FF00]">
                       {formatBytes(snapshot.activeTransfer.receivedBytes)} /{' '}
                       {formatBytes(snapshot.activeTransfer.totalBytes)}
@@ -496,17 +532,28 @@ export function RecordingsDrawer({
                   )}
                 </div>
               )}
+              {activeClipUrl && activeIsTransferring && (
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-zinc-900/90">
+                  <div
+                    className="h-full bg-[#D4FF00] transition-all duration-150"
+                    style={{ width: `${activeProgressPct}%` }}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 px-5 py-3.5">
               <span className="font-mono-tech text-xs text-zinc-400">
                 {formatDuration(activeClip.durationMs)} · {formatBytes(activeClip.sizeBytes)}
+                {activeClipUrl && activeIsTransferring && snapshot.activeTransfer
+                  ? ` · Streaming ${activeProgressPct}%`
+                  : ''}
               </span>
 
               <div className="flex items-center gap-2">
-                {activeClipUrl && (
+                {activeClipDownloadUrl && (
                   <a
-                    href={activeClipUrl}
+                    href={activeClipDownloadUrl}
                     download={activeClip.filename}
                     className="inline-flex items-center gap-1.5 rounded-full bg-[#D4FF00] px-4 py-1.5 text-xs font-bold text-[#050505] hover:bg-[#e1ff4d]">
                     <Download className="h-3.5 w-3.5" />
