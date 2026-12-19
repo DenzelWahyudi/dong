@@ -3,6 +3,7 @@ import { Check, Shield, Sliders, X } from 'lucide-react';
 import { DEFAULT_BROKER_URL, parsePairingInput } from '../services/configStore';
 import type {
   RemoteDoorbellSettings,
+  RingCooldownSec,
   ScreenIdleMode,
   ViewerConfig,
 } from '../types/doorbell';
@@ -21,6 +22,14 @@ type ModalTab = 'rules' | 'pairing';
 
 const STORAGE_LIMIT_OPTIONS_MB = [4096, 32768, 65536, 131072] as const;
 const DEFAULT_MAX_STORAGE_MB = 4096;
+const RING_COOLDOWN_OPTIONS_SEC = [0, 3, 5] as const;
+const DEFAULT_RING_COOLDOWN_SEC: RingCooldownSec = 0;
+
+function normalizeRingCooldownSec(value: unknown): RingCooldownSec {
+  const num = Number(value);
+  if (num === 3 || num === 5) return num;
+  return DEFAULT_RING_COOLDOWN_SEC;
+}
 
 export function SettingsModal(props: SettingsModalProps) {
   if (!props.open) return null;
@@ -75,8 +84,8 @@ function SettingsDialogContent({
   const [idleTimeoutSec, setIdleTimeoutSec] = useState(
     remoteSettings?.idleTimeoutSec ?? 20,
   );
-  const [ringCooldownSec, setRingCooldownSec] = useState(
-    remoteSettings?.ringCooldownSec ?? 15,
+  const [ringCooldownSec, setRingCooldownSec] = useState<RingCooldownSec>(() =>
+    normalizeRingCooldownSec(remoteSettings?.ringCooldownSec),
   );
 
   // Local website pairing draft
@@ -368,17 +377,24 @@ function SettingsDialogContent({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-xs text-zinc-400">
-                        Ring Cooldown (sec)
+                      <label className="mb-1.5 block text-xs text-zinc-400">
+                        Ring Cooldown
                       </label>
-                      <input
-                        type="number"
-                        min={5}
-                        max={90}
-                        value={ringCooldownSec}
-                        onChange={(e) => setRingCooldownSec(Number(e.target.value))}
-                        className="w-full rounded-xl border border-zinc-800 bg-[#0e1015] px-3 py-2 text-base text-white outline-none focus:border-[#D4FF00] sm:text-xs"
-                      />
+                      <div className="flex flex-wrap gap-1.5">
+                        {RING_COOLDOWN_OPTIONS_SEC.map((sec) => (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => setRingCooldownSec(sec)}
+                            className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold ${
+                              ringCooldownSec === sec
+                                ? 'border-[#D4FF00] bg-[#D4FF00] text-[#050505]'
+                                : 'border-zinc-800 bg-[#12141a] text-zinc-300'
+                            }`}>
+                            {sec === 0 ? 'Off' : `${sec}s`}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
 

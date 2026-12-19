@@ -32,9 +32,11 @@ import { doorbellController } from '@/services/doorbellController';
 import { sendDoorbellNtfyAlert } from '@/services/ntfy';
 import {
   DEFAULT_MAX_STORAGE_MB,
+  RING_COOLDOWN_OPTIONS_SEC,
   STORAGE_LIMIT_OPTIONS_MB,
   getClipMp4File,
   getClipThumbnailFile,
+  normalizeRingCooldownSec,
 } from '@/services/storage';
 import type {
   ClipMetadata,
@@ -373,7 +375,7 @@ export default function AdminConsoleScreen() {
     try {
       await doorbellController.updateSettings({
         ...draft,
-        ringCooldownSec: Math.max(5, Number(draft.ringCooldownSec) || 15),
+        ringCooldownSec: normalizeRingCooldownSec(draft.ringCooldownSec),
         ringRecordDurationSec: Math.max(10, Number(draft.ringRecordDurationSec) || 45),
         motionClipDurationSec: Math.max(10, Number(draft.motionClipDurationSec) || 20),
         maxStorageMb: Math.max(128, Number(draft.maxStorageMb) || DEFAULT_MAX_STORAGE_MB),
@@ -871,7 +873,7 @@ export default function AdminConsoleScreen() {
 
               <Text style={styles.inputLabel}>Ring Cooldown</Text>
               <View style={styles.chipRow}>
-                {[10, 15, 30].map((sec) => (
+                {RING_COOLDOWN_OPTIONS_SEC.map((sec) => (
                   <Pressable
                     key={sec}
                     onPress={() => setDraft((p) => ({ ...p, ringCooldownSec: sec }))}
@@ -884,7 +886,7 @@ export default function AdminConsoleScreen() {
                         styles.choiceChipText,
                         draft.ringCooldownSec === sec && styles.choiceChipTextActive,
                       ]}>
-                      {sec}s
+                      {sec === 0 ? 'Off' : `${sec}s`}
                     </Text>
                   </Pressable>
                 ))}

@@ -1,9 +1,21 @@
 import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import { generateRandomHex } from '@/services/crypto';
-import type { ClipMetadata, DoorbellSettings } from '@/types/doorbell';
+import type {
+  ClipMetadata,
+  DoorbellSettings,
+  RingCooldownSec,
+} from '@/types/doorbell';
 
 export const STORAGE_LIMIT_OPTIONS_MB = [4096, 32768, 65536, 131072] as const;
 export const DEFAULT_MAX_STORAGE_MB = 4096;
+export const RING_COOLDOWN_OPTIONS_SEC = [0, 3, 5] as const;
+export const DEFAULT_RING_COOLDOWN_SEC: RingCooldownSec = 0;
+
+export function normalizeRingCooldownSec(value: unknown): RingCooldownSec {
+  const num = Number(value);
+  if (num === 3 || num === 5) return num;
+  return DEFAULT_RING_COOLDOWN_SEC;
+}
 
 const DONG_DIR = new Directory(Paths.document, 'dong');
 const RECORDINGS_DIR = new Directory(DONG_DIR, 'recordings');
@@ -51,7 +63,7 @@ function buildDefaultSettings(): DoorbellSettings {
     ntfyServerUrl: 'https://ntfy.sh',
     ntfyTopic: `dong-alerts-${topicSuffix}`,
     ntfyToken: '',
-    ringCooldownSec: 15,
+    ringCooldownSec: DEFAULT_RING_COOLDOWN_SEC,
     ringRecordDurationSec: 45,
     motionLoopEnabled: false,
     motionClipDurationSec: 20,
@@ -85,6 +97,7 @@ export async function loadSettings(): Promise<DoorbellSettings> {
       doorbellId: parsed.doorbellId || defaults.doorbellId,
       pairingSecret: parsed.pairingSecret || defaults.pairingSecret,
       ntfyTopic: parsed.ntfyTopic || defaults.ntfyTopic,
+      ringCooldownSec: normalizeRingCooldownSec(parsed.ringCooldownSec),
       kioskLockEnabled: parsed.kioskLockEnabled ?? defaults.kioskLockEnabled,
     };
   } catch {

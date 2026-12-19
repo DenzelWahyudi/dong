@@ -16,6 +16,7 @@ import { sendDoorbellNtfyAlert } from '@/services/ntfy';
 import { DoorbellSignalingClient } from '@/services/signaling';
 import {
   DEFAULT_MAX_STORAGE_MB,
+  DEFAULT_RING_COOLDOWN_SEC,
   allocateClipPaths,
   appendClipAndEnforceQuota,
   deleteClipById,
@@ -23,6 +24,7 @@ import {
   getClipThumbnailBase64,
   loadClipsIndex,
   loadSettings,
+  normalizeRingCooldownSec,
   saveSettings,
   streamClipFileChunks,
 } from '@/services/storage';
@@ -119,7 +121,7 @@ class DoorbellController {
       ntfyServerUrl: 'https://ntfy.sh',
       ntfyTopic: '',
       ntfyToken: '',
-      ringCooldownSec: 15,
+      ringCooldownSec: DEFAULT_RING_COOLDOWN_SEC,
       ringRecordDurationSec: 45,
       motionLoopEnabled: false,
       motionClipDurationSec: 20,
@@ -233,17 +235,23 @@ class DoorbellController {
   }
 
   async updateSettings(next: DoorbellSettings): Promise<void> {
+    const normalizedNext: DoorbellSettings = {
+      ...next,
+      ringCooldownSec: normalizeRingCooldownSec(next.ringCooldownSec),
+    };
     const prevBroker = this.state.settings.brokerUrl;
     const prevId = this.state.settings.doorbellId;
     const prevSecret = this.state.settings.pairingSecret;
     const prevKioskLock = this.state.settings.kioskLockEnabled;
 
-    await saveSettings(next);
-    const { clips, deletedIds } = await enforceStorageQuota(next.maxStorageMb);
+    await saveSettings(normalizedNext);
+    const { clips, deletedIds } = await enforceStorageQuota(
+      normalizedNext.maxStorageMb,
+    );
     this.patchState({
-      settings: next,
+      settings: normalizedNext,
       clips,
-      kioskTemporarilyUnlocked: next.kioskLockEnabled
+      kioskTemporarilyUnlocked: normalizedNext.kioskLockEnabled
         ? prevKioskLock
           ? this.state.kioskTemporarilyUnlocked
           : false
@@ -254,16 +262,16 @@ class DoorbellController {
     }
 
     const signalingChanged =
-      prevBroker !== next.brokerUrl ||
-      prevId !== next.doorbellId ||
-      prevSecret !== next.pairingSecret;
+      prevBroker !== normalizedNext.brokerUrl ||
+      prevId !== normalizedNext.doorbellId ||
+      prevSecret !== normalizedNext.pairingSecret;
 
     if (signalingChanged) {
-      await this.signaling.connect(next);
+      await this.signaling.connect(normalizedNext);
     }
 
     await this.syncCameraAndMotion();
-    await this.syncKioskMode(next.kioskLockEnabled && !prevKioskLock);
+    await this.syncKioskMode(normalizedNext.kioskLockEnabled && !prevKioskLock);
     this.scheduleIdleBlackout();
     await this.publishPresenceNow();
   }
@@ -531,6 +539,15 @@ class DoorbellController {
         this.state.settings.ringRecordDurationSec * 1000,
       );
     }
+    if (
+      !this.state.isRecording &&
+      !this.pc &&
+      this.state.cooldownRemainingSec === 0 &&
+      this.state.status === 'ringing'
+    ) {
+      this.patchState({ status: 'standby' });
+      this.scheduleIdleBlackout();
+    }
 
     // Fire ntfy notification + MQTT ring alert in parallel
     const sessionId = this.currentSessionId || generateRandomHex(6);
@@ -553,7 +570,10 @@ class DoorbellController {
   }
 
   private startCooldownTimer(seconds: number): void {
-    if (this.cooldownTimer) clearInterval(this.cooldownTimer);
+    if (this.cooldownTimer) {
+      clearInterval(this.cooldownTimer);
+      this.cooldownTimer = null;
+    }
     let remaining = Math.max(0, Math.round(seconds));
     this.patchState({ cooldownRemainingSec: remaining });
     if (remaining <= 0) return;
@@ -641,6 +661,15 @@ class DoorbellController {
       isRecording: false,
       recordingTrigger: null,
     });
+    if (
+      trigger === 'ring' &&
+      !this.pc &&
+      this.state.cooldownRemainingSec === 0 &&
+      this.state.status === 'ringing'
+    ) {
+      this.patchState({ status: 'standby' });
+      this.scheduleIdleBlackout();
+    }
     this.sendDcEvent({
       type: 'recording_changed',
       isRecording: false,
@@ -1116,7 +1145,12 @@ class DoorbellController {
         await this.updateSettings(merged);
         this.sendDcEvent({
           type: 'settings_updated',
-          settings: cmd.settings,
+          settings: {
+            ...cmd.settings,
+            ...(cmd.settings.ringCooldownSec !== undefined
+              ? { ringCooldownSec: this.state.settings.ringCooldownSec }
+              : {}),
+          },
         });
         await this.sendStateSnapshot();
         break;

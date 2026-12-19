@@ -4,6 +4,8 @@ export type ClipFilter = 'all' | RecordingTrigger;
 
 export type ScreenIdleMode = 'blackout_motion' | 'dim_always_on';
 
+export type RingCooldownSec = 0 | 3 | 5;
+
 export type DoorbellStatus =
   | 'standby'
   | 'ringing'
@@ -20,7 +22,7 @@ export interface DoorbellSettings {
   ntfyServerUrl: string;
   ntfyTopic: string;
   ntfyToken: string;
-  ringCooldownSec: number;
+  ringCooldownSec: RingCooldownSec;
   ringRecordDurationSec: number;
   motionLoopEnabled: boolean;
   motionClipDurationSec: number;
@@ -72,7 +74,7 @@ export interface DoorbellPresence {
     motionClipDurationSec: number;
     maxStorageMb: number;
     screenIdleMode: ScreenIdleMode;
-    ringCooldownSec: number;
+    ringCooldownSec: RingCooldownSec;
     idleTimeoutSec: number;
   };
 }

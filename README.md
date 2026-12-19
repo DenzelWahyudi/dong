@@ -195,7 +195,7 @@ For silent, zero-prompt **Device Owner Lock Task** mode (disabling Home, Recents
 | MQTT Broker | `wss://broker.emqx.io:8084/mqtt` | Presence published every `12s` (stale after `45s`) |
 | `ntfy` Server | `https://ntfy.sh` | Supports optional Bearer token (`ntfyToken`) |
 | Ring Clip Duration | `45s` | Options: `20s`, `45s`, `60s`, `90s` (extends up to +90s during live call) |
-| Ring Cooldown | `15s` | Options: `10s`, `15s`, `30s` (min `5s`) |
+| Ring Cooldown | `Off` (`0s`) | Options: `Off`, `3s`, `5s` |
 | Motion Loop Recording | `false` (off) | Clip options: `15s`, `20s`, `30s`; default sensitivity `62` |
 | Auto-Cleanup Storage Cap | `4 GB` (`4096 MB`) | Options: `4 GB`, `32 GB`, `64 GB`, `128 GB` |
 | Screen Idle Mode | `blackout_motion` | `blackout_motion` (brightness `0` + tap/motion wake) or `dim_always_on` (`0.18`) |
