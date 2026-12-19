@@ -164,7 +164,6 @@ object DoorbellIsoBmff {
   fun buildInitSegment(
     width: Int,
     height: Int,
-    rotation: Int,
     spsList: List<ByteArray>,
     ppsList: List<ByteArray>,
     audioSampleRate: Int,
@@ -190,12 +189,12 @@ object DoorbellIsoBmff {
       writeInt32(out, 0x00010000)
       writeInt16(out, 0x0100)
       writeZeros(out, 10)
-      writeMatrix(out, 0)
+      writeIdentityMatrix(out)
       writeZeros(out, 24)
       writeInt32(out, if (hasAudio) 3 else 2)
     }
 
-    val videoTrak = buildVideoTrak(width, height, rotation, spsList, ppsList)
+    val videoTrak = buildVideoTrak(width, height, spsList, ppsList)
     val audioTrak = if (hasAudio && audioAsc != null) {
       buildAudioTrak(audioSampleRate, audioChannels, audioBitrate, audioAsc)
     } else {
@@ -436,7 +435,6 @@ object DoorbellIsoBmff {
   private fun buildVideoTrak(
     width: Int,
     height: Int,
-    rotation: Int,
     spsList: List<ByteArray>,
     ppsList: List<ByteArray>
   ): ByteArray {
@@ -451,7 +449,7 @@ object DoorbellIsoBmff {
       writeInt16(out, 0)
       writeInt16(out, 0)
       writeInt16(out, 0)
-      writeMatrix(out, rotation)
+      writeIdentityMatrix(out)
       writeInt32(out, width shl 16)
       writeInt32(out, height shl 16)
     }
@@ -561,7 +559,7 @@ object DoorbellIsoBmff {
       writeInt16(out, 0)
       writeInt16(out, 0x0100)
       writeInt16(out, 0)
-      writeMatrix(out, 0)
+      writeIdentityMatrix(out)
       writeInt32(out, 0)
       writeInt32(out, 0)
     }
@@ -752,18 +750,12 @@ object DoorbellIsoBmff {
     out.write(length and 0x7F)
   }
 
-  private fun writeMatrix(out: ByteArrayOutputStream, rotation: Int) {
-    val (a, b, c, d) = when (rotation) {
-      90 -> intArrayOf(0, 0x00010000, -0x00010000, 0)
-      180 -> intArrayOf(-0x00010000, 0, 0, -0x00010000)
-      270 -> intArrayOf(0, -0x00010000, 0x00010000, 0)
-      else -> intArrayOf(0x00010000, 0, 0, 0x00010000)
-    }
-    writeInt32(out, a)
-    writeInt32(out, b)
+  private fun writeIdentityMatrix(out: ByteArrayOutputStream) {
+    writeInt32(out, 0x00010000)
     writeInt32(out, 0)
-    writeInt32(out, c)
-    writeInt32(out, d)
+    writeInt32(out, 0)
+    writeInt32(out, 0)
+    writeInt32(out, 0x00010000)
     writeInt32(out, 0)
     writeInt32(out, 0)
     writeInt32(out, 0)

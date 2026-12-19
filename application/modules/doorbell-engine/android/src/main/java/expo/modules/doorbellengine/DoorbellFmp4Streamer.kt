@@ -22,8 +22,8 @@ class DoorbellFmp4Streamer(
   private val onFinished: (ClipStreamFinishedEvent) -> Unit
 ) {
   companion object {
-    private const val DEFAULT_CHUNK_SIZE = 64 * 1024
-    private const val HIGH_WATERMARK_BYTES = 1024L * 1024L
+    private const val DEFAULT_CHUNK_SIZE = 32 * 1024
+    private const val HIGH_WATERMARK_BYTES = 256L * 1024L
     private const val BACKPRESSURE_SLEEP_MS = 3L
   }
 

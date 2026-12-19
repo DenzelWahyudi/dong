@@ -65,9 +65,10 @@ export interface DoorbellRuntimeState {
 type StateSubscriber = (state: DoorbellRuntimeState) => void;
 type ChimeCallback = () => void;
 
-const CHUNK_SIZE_BYTES = 64 * 1024;
-const HIGH_WATERMARK_BYTES = 1024 * 1024;
-const LOW_WATERMARK_BYTES = 512 * 1024;
+const CHUNK_SIZE_BYTES = 32 * 1024;
+const HIGH_WATERMARK_BYTES = 256 * 1024;
+const LOW_WATERMARK_BYTES = 128 * 1024;
+const CLIP_CHANNEL_PREFIX = 'dong-clip-';
 const DEFAULT_CLIPS_PAGE_SIZE = 50;
 const THUMB_HIGH_WATERMARK_BYTES = 64 * 1024;
 const THUMB_LOW_WATERMARK_BYTES = 32 * 1024;
@@ -93,7 +94,7 @@ class DoorbellController {
 
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
-  private mediaDataChannel: RTCDataChannel | null = null;
+  private clipStreamChannels = new Map<string, RTCDataChannel>();
   private videoSender: ReturnType<RTCPeerConnection['addTrack']> | null = null;
   private liveVideoPaused = false;
   private videoPauseQueue: Promise<void> = Promise.resolve();
@@ -238,6 +239,9 @@ class DoorbellController {
     this.clipStreamSub?.remove();
     this.clipStreamSub = DoorbellEngine.addClipStreamFinishedListener((event) => {
       this.activeTransfers.delete(event.transferId);
+      if (event.event === 'cancelled') {
+        this.closeClipStreamChannel(event.transferId);
+      }
       void this.syncLiveVideoPause();
     });
 
@@ -892,8 +896,6 @@ class DoorbellController {
 
     const dc = pc.createDataChannel('dong-control', { ordered: true });
     this.attachDataChannel(dc);
-    const mediaDc = pc.createDataChannel('dong-media', { ordered: true });
-    this.attachMediaDataChannel(mediaDc);
 
     pc.addEventListener('icecandidate', (event) => {
       if (event.candidate && this.currentSessionId === sessionId) {
@@ -1048,9 +1050,24 @@ class DoorbellController {
     return task;
   }
 
-  private attachMediaDataChannel(dc: RTCDataChannel): void {
-    this.mediaDataChannel = dc;
-    dc.binaryType = 'arraybuffer';
+  private closeClipStreamChannel(transferId: string): void {
+    const channel = this.clipStreamChannels.get(transferId);
+    if (!channel) return;
+    this.clipStreamChannels.delete(transferId);
+    try {
+      channel.close();
+    } catch {
+      // Ignore already-closed channel
+    }
+  }
+
+  private cancelClipTransfer(transferId: string): void {
+    const wasActive = this.activeTransfers.delete(transferId);
+    DoorbellEngine.cancelClipStream(transferId);
+    this.closeClipStreamChannel(transferId);
+    if (wasActive) {
+      void this.syncLiveVideoPause();
+    }
   }
 
   private async sendClipsList(cmd?: {
@@ -1226,17 +1243,10 @@ class DoorbellController {
         await this.deleteClip(cmd.clipId);
         break;
       case 'cancel_stream':
-        if (this.activeTransfers.has(cmd.transferId)) {
-          this.activeTransfers.set(cmd.transferId, false);
-        }
-        DoorbellEngine.cancelClipStream(cmd.transferId);
+        this.cancelClipTransfer(cmd.transferId);
         break;
       case 'stream_clip':
-        void this.handleStreamClip(
-          cmd.transferId,
-          cmd.clipId,
-          Boolean(cmd.useMediaChannel),
-        );
+        this.handleStreamClip(cmd.transferId, cmd.clipId);
         break;
       case 'speaker_state':
         this.patchState({
@@ -1275,18 +1285,9 @@ class DoorbellController {
     }
   }
 
-  private async handleStreamClip(
-    transferId: string,
-    clipId: string,
-    useMediaChannel: boolean,
-  ): Promise<void> {
+  private handleStreamClip(transferId: string, clipId: string): void {
     const clip = this.state.clips.find((c) => c.id === clipId);
-    const targetDc =
-      useMediaChannel && this.mediaDataChannel?.readyState === 'open'
-        ? this.mediaDataChannel
-        : this.dataChannel;
-
-    if (!clip || !targetDc || targetDc.readyState !== 'open') {
+    if (!clip || !this.pc || !this.dataChannel || this.dataChannel.readyState !== 'open') {
       if (this.dataChannel && this.dataChannel.readyState === 'open') {
         this.sendDcEvent({
           type: 'clip_stream_error',
@@ -1299,41 +1300,87 @@ class DoorbellController {
     }
 
     const mimeType = clip.mimeType || 'video/mp4';
-    const isFmp4 = mimeType.includes('codecs=');
 
+    this.cancelClipTransfer(transferId);
+    const clipDc = this.pc.createDataChannel(`${CLIP_CHANNEL_PREFIX}${transferId}`, {
+      ordered: true,
+    });
+    clipDc.binaryType = 'arraybuffer';
+    this.clipStreamChannels.set(transferId, clipDc);
     this.activeTransfers.set(transferId, true);
     void this.syncLiveVideoPause();
 
-    // Native path streams pre-fragmented fMP4 directly off disk into org.webrtc.DataChannel with zero base64 overhead.
-    if (DoorbellEngine.hasNativeClipStreamer()) {
-      const internalDc = targetDc as unknown as {
-        _peerConnectionId?: number;
-        _reactTag?: string;
-      };
+    let started = false;
+    const startTransfer = () => {
+      if (started) return;
       if (
-        typeof internalDc._peerConnectionId === 'number' &&
-        typeof internalDc._reactTag === 'string'
+        !this.activeTransfers.get(transferId) ||
+        this.clipStreamChannels.get(transferId) !== clipDc ||
+        clipDc.readyState !== 'open'
       ) {
-        const started = DoorbellEngine.startClipStream(
-          internalDc._peerConnectionId,
-          internalDc._reactTag,
-          getClipMp4NativePath(clip.filename),
-          transferId,
-          clip.id,
-          mimeType,
-          clip.durationMs,
-          CHUNK_SIZE_BYTES,
-        );
-        if (started) {
-          return;
+        return;
+      }
+      started = true;
+
+      // Native path streams pre-fragmented fMP4 directly off disk into org.webrtc.DataChannel with zero base64 overhead.
+      if (DoorbellEngine.hasNativeClipStreamer()) {
+        const internalDc = clipDc as unknown as {
+          _peerConnectionId?: number;
+          _reactTag?: string;
+        };
+        if (
+          typeof internalDc._peerConnectionId === 'number' &&
+          typeof internalDc._reactTag === 'string'
+        ) {
+          const startedNative = DoorbellEngine.startClipStream(
+            internalDc._peerConnectionId,
+            internalDc._reactTag,
+            getClipMp4NativePath(clip.filename),
+            transferId,
+            clip.id,
+            mimeType,
+            clip.durationMs,
+            CHUNK_SIZE_BYTES,
+          );
+          if (startedNative) {
+            return;
+          }
         }
       }
-    }
 
+      void this.streamClipViaJs(transferId, clip, clipDc, mimeType);
+    };
+
+    const handleClosed = () => {
+      if (this.clipStreamChannels.get(transferId) === clipDc) {
+        this.clipStreamChannels.delete(transferId);
+      }
+      if (this.activeTransfers.delete(transferId)) {
+        DoorbellEngine.cancelClipStream(transferId);
+        void this.syncLiveVideoPause();
+      }
+    };
+
+    clipDc.addEventListener('close', handleClosed);
+    clipDc.addEventListener('error', handleClosed);
+    if (clipDc.readyState === 'open') {
+      startTransfer();
+    } else {
+      clipDc.addEventListener('open', startTransfer);
+    }
+  }
+
+  private async streamClipViaJs(
+    transferId: string,
+    clip: ClipMetadata,
+    targetDc: RTCDataChannel,
+    mimeType: string,
+  ): Promise<void> {
+    const isFmp4 = mimeType.includes('codecs=');
     this.sendEventOnChannel(targetDc, {
       type: 'clip_stream_start',
       transferId,
-      clipId,
+      clipId: clip.id,
       totalBytes: clip.sizeBytes,
       mimeType,
       format: isFmp4 ? 'fmp4' : 'mp4',
@@ -1361,20 +1408,22 @@ class DoorbellController {
           targetDc.readyState !== 'open',
       );
 
-      if (this.activeTransfers.get(transferId)) {
+      if (this.activeTransfers.get(transferId) && targetDc.readyState === 'open') {
         this.sendEventOnChannel(targetDc, {
           type: 'clip_stream_end',
           transferId,
-          clipId,
+          clipId: clip.id,
         });
       }
     } catch (err) {
-      this.sendEventOnChannel(targetDc, {
-        type: 'clip_stream_error',
-        transferId,
-        clipId,
-        error: err instanceof Error ? err.message : 'Failed reading clip',
-      });
+      if (this.activeTransfers.get(transferId) && targetDc.readyState === 'open') {
+        this.sendEventOnChannel(targetDc, {
+          type: 'clip_stream_error',
+          transferId,
+          clipId: clip.id,
+          error: err instanceof Error ? err.message : 'Failed reading clip',
+        });
+      }
     } finally {
       this.activeTransfers.delete(transferId);
       void this.syncLiveVideoPause();
@@ -1394,14 +1443,14 @@ class DoorbellController {
     this.videoSender = null;
     this.liveVideoPaused = false;
 
-    if (this.mediaDataChannel) {
+    for (const channel of this.clipStreamChannels.values()) {
       try {
-        this.mediaDataChannel.close();
+        channel.close();
       } catch {
         // Ignore
       }
-      this.mediaDataChannel = null;
     }
+    this.clipStreamChannels.clear();
 
     if (this.dataChannel) {
       try {

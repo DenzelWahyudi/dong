@@ -106,7 +106,6 @@ export type DataChannelCommand =
       type: 'stream_clip';
       transferId: string;
       clipId: string;
-      useMediaChannel?: boolean;
     }
   | { type: 'cancel_stream'; transferId: string }
   | { type: 'delete_clip'; clipId: string }

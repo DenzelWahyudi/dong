@@ -11,6 +11,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.util.Log
 import org.webrtc.VideoFrame
+import org.webrtc.YuvHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -128,9 +129,12 @@ class DoorbellMp4Recorder {
   private var audioEncoder: MediaCodec? = null
   private var outputStream: FileOutputStream? = null
 
+  private var configuredSrcWidth = 0
+  private var configuredSrcHeight = 0
   private var configuredWidth = 0
   private var configuredHeight = 0
   private var configuredRotation = 0
+  private var rotatedI420Buffer: ByteBuffer? = null
   private var audioSampleRate = 48000
   private var audioChannels = 1
 
@@ -164,9 +168,12 @@ class DoorbellMp4Recorder {
     this.startedAtMs = System.currentTimeMillis()
     this.videoFormatReadyAtMs = 0L
     this.basePtsUs = -1L
+    this.configuredSrcWidth = 0
+    this.configuredSrcHeight = 0
     this.configuredWidth = 0
     this.configuredHeight = 0
     this.configuredRotation = 0
+    this.rotatedI420Buffer = null
     this.audioSampleRate = 48000
     this.audioChannels = 1
     this.videoSpsList = emptyList()
@@ -240,16 +247,28 @@ class DoorbellMp4Recorder {
     return (nowUs - basePtsUs).coerceAtLeast(0L)
   }
 
-  private fun ensureInitialized(width: Int, height: Int, rotation: Int) {
+  private fun normalizeRotation(rotation: Int): Int {
+    val normalized = ((rotation % 360) + 360) % 360
+    return when (normalized) {
+      90, 180, 270 -> normalized
+      else -> 0
+    }
+  }
+
+  private fun ensureInitialized(srcWidth: Int, srcHeight: Int, normalizedRotation: Int) {
     if (videoEncoder != null) return
 
-    val evenW = (width and 1.inv()).coerceAtLeast(16)
-    val evenH = (height and 1.inv()).coerceAtLeast(16)
-    configuredWidth = evenW
-    configuredHeight = evenH
-    configuredRotation = ((rotation % 360) + 360) % 360
+    val evenSrcW = (srcWidth and 1.inv()).coerceAtLeast(16)
+    val evenSrcH = (srcHeight and 1.inv()).coerceAtLeast(16)
+    val swapDimensions = normalizedRotation == 90 || normalizedRotation == 270
 
-    val vFormat = MediaFormat.createVideoFormat(VIDEO_MIME, evenW, evenH).apply {
+    configuredSrcWidth = evenSrcW
+    configuredSrcHeight = evenSrcH
+    configuredRotation = normalizedRotation
+    configuredWidth = if (swapDimensions) evenSrcH else evenSrcW
+    configuredHeight = if (swapDimensions) evenSrcW else evenSrcH
+
+    val vFormat = MediaFormat.createVideoFormat(VIDEO_MIME, configuredWidth, configuredHeight).apply {
       setInteger(
         MediaFormat.KEY_COLOR_FORMAT,
         MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
@@ -263,6 +282,10 @@ class DoorbellMp4Recorder {
     vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
     vCodec.start()
     videoEncoder = vCodec
+
+    if (normalizedRotation != 0) {
+      rotatedI420Buffer = ByteBuffer.allocateDirect((configuredWidth * configuredHeight * 3) / 2)
+    }
   }
 
   private fun ensureAudioEncoder(sampleRate: Int, channels: Int) {
@@ -354,7 +377,6 @@ class DoorbellMp4Recorder {
     val initBytes = DoorbellIsoBmff.buildInitSegment(
       width = configuredWidth,
       height = configuredHeight,
-      rotation = configuredRotation,
       spsList = videoSpsList,
       ppsList = videoPpsList,
       audioSampleRate = audioSampleRate,
@@ -472,23 +494,96 @@ class DoorbellMp4Recorder {
   private fun encodeVideoFrame(frame: VideoFrame) {
     val i420 = frame.buffer.toI420() ?: return
     try {
-      ensureInitialized(i420.width, i420.height, frame.rotation)
+      val normalizedRotation = normalizeRotation(frame.rotation)
+      ensureInitialized(i420.width, i420.height, normalizedRotation)
 
       if (thumbnailWritten.compareAndSet(false, true)) {
-        saveJpegThumbnail(i420, frame.rotation, thumbnailPath)
+        saveJpegThumbnail(i420, normalizedRotation, thumbnailPath)
       }
 
       val encoder = videoEncoder ?: return
+      val evenSrcW = i420.width and 1.inv()
+      val evenSrcH = i420.height and 1.inv()
+      if (
+        normalizedRotation != configuredRotation ||
+        evenSrcW != configuredSrcWidth ||
+        evenSrcH != configuredSrcHeight
+      ) {
+        drainVideoEncoder(false)
+        maybeWriteInitSegment()
+        return
+      }
+
+      val rotatedDst = if (configuredRotation != 0) {
+        rotatedI420Buffer ?: return
+      } else {
+        null
+      }
+
       val inputIdx = encoder.dequeueInputBuffer(10_000L)
       if (inputIdx >= 0) {
+        val ySrc: ByteBuffer
+        val uSrc: ByteBuffer
+        val vSrc: ByteBuffer
+        val yStride: Int
+        val uStride: Int
+        val vStride: Int
+
+        if (rotatedDst != null) {
+          rotatedDst.clear()
+          YuvHelper.I420Rotate(
+            i420.dataY,
+            i420.strideY,
+            i420.dataU,
+            i420.strideU,
+            i420.dataV,
+            i420.strideV,
+            rotatedDst,
+            configuredSrcWidth,
+            configuredSrcHeight,
+            configuredRotation
+          )
+          val ySize = configuredWidth * configuredHeight
+          val uvSize = (configuredWidth / 2) * (configuredHeight / 2)
+          rotatedDst.position(0)
+          ySrc = rotatedDst.slice()
+          rotatedDst.position(ySize)
+          uSrc = rotatedDst.slice()
+          rotatedDst.position(ySize + uvSize)
+          vSrc = rotatedDst.slice()
+          yStride = configuredWidth
+          uStride = configuredWidth / 2
+          vStride = configuredWidth / 2
+        } else {
+          ySrc = i420.dataY
+          uSrc = i420.dataU
+          vSrc = i420.dataV
+          yStride = i420.strideY
+          uStride = i420.strideU
+          vStride = i420.strideV
+        }
+
         val image = encoder.getInputImage(inputIdx)
         if (image != null) {
-          copyI420ToImage(i420, image, configuredWidth, configuredHeight)
+          copyPlanesToImage(
+            ySrc, yStride,
+            uSrc, uStride,
+            vSrc, vStride,
+            image,
+            configuredWidth,
+            configuredHeight
+          )
           image.close()
         } else {
           val buf = encoder.getInputBuffer(inputIdx)
           if (buf != null) {
-            copyI420ToBuffer(i420, buf, configuredWidth, configuredHeight)
+            if (rotatedDst != null) {
+              rotatedDst.clear()
+              buf.clear()
+              buf.put(rotatedDst)
+            } else {
+              copyI420ToBuffer(i420, buf, configuredWidth, configuredHeight)
+            }
           }
         }
         val ptsUs = getRelativePtsUs(System.nanoTime() / 1000L)
@@ -645,6 +740,7 @@ class DoorbellMp4Recorder {
       outputStream?.close()
     } catch (_: Throwable) {}
     outputStream = null
+    rotatedI420Buffer = null
     pendingPackets.clear()
     currentVideoSamples.clear()
     currentAudioSamples.clear()
@@ -668,16 +764,21 @@ class DoorbellMp4Recorder {
     )
   }
 
-  private fun copyI420ToImage(
-    src: VideoFrame.I420Buffer,
+  private fun copyPlanesToImage(
+    srcY: ByteBuffer,
+    srcStrideY: Int,
+    srcU: ByteBuffer,
+    srcStrideU: Int,
+    srcV: ByteBuffer,
+    srcStrideV: Int,
     image: android.media.Image,
     width: Int,
     height: Int
   ) {
     val planes = image.planes
-    copyPlane(src.dataY, src.strideY, planes[0].buffer, planes[0].rowStride, planes[0].pixelStride, width, height)
-    copyPlane(src.dataU, src.strideU, planes[1].buffer, planes[1].rowStride, planes[1].pixelStride, width / 2, height / 2)
-    copyPlane(src.dataV, src.strideV, planes[2].buffer, planes[2].rowStride, planes[2].pixelStride, width / 2, height / 2)
+    copyPlane(srcY, srcStrideY, planes[0].buffer, planes[0].rowStride, planes[0].pixelStride, width, height)
+    copyPlane(srcU, srcStrideU, planes[1].buffer, planes[1].rowStride, planes[1].pixelStride, width / 2, height / 2)
+    copyPlane(srcV, srcStrideV, planes[2].buffer, planes[2].rowStride, planes[2].pixelStride, width / 2, height / 2)
   }
 
   private fun copyPlane(

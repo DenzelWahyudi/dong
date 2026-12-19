@@ -321,11 +321,11 @@ export function RecordingsDrawer({
       : 0;
 
   const handleCloseModal = useCallback(() => {
-    if (activeClip && snapshot.fetchedClipUrls[activeClip.id]) {
+    if (activeClip) {
       onReleaseStreamingClip(activeClip.id);
     }
     setSelectedClipId(null);
-  }, [activeClip, onReleaseStreamingClip, snapshot.fetchedClipUrls]);
+  }, [activeClip, onReleaseStreamingClip]);
 
   const handleOpenClip = useCallback(
     (clip: ClipMetadata) => {
@@ -564,7 +564,7 @@ export function RecordingsDrawer({
                   type="button"
                   onClick={() => {
                     onDeleteClip(activeClip.id);
-                    setSelectedClipId(null);
+                    handleCloseModal();
                   }}
                   className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/10 px-3.5 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20">
                   <Trash2 className="h-3.5 w-3.5" />
