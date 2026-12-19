@@ -3,6 +3,9 @@ package expo.modules.doorbellengine
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.StatFs
 import com.facebook.react.bridge.ReactContext
@@ -13,6 +16,11 @@ import org.webrtc.VideoTrack
 import java.util.concurrent.TimeUnit
 
 class DoorbellEngineModule : Module() {
+  private val networkLock = Any()
+  private var connectivityManager: ConnectivityManager? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+  private var lastNetworkSnapshot: Triple<Boolean, String, Boolean>? = null
+
   private val motionDetector = DoorbellMotionDetector { score, timestamp ->
     try {
       sendEvent(
@@ -30,20 +38,23 @@ class DoorbellEngineModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("DoorbellEngine")
 
-    Events("onMotionDetected")
+    Events("onMotionDetected", "onNetworkChanged")
 
     OnCreate {
       DoorbellFrameCoordinator.registerProcessor()
       DoorbellFrameCoordinator.attachMotionDetector(motionDetector)
+      registerNetworkCallback()
     }
 
     OnDestroy {
+      unregisterNetworkCallback()
       DoorbellFrameCoordinator.detachVideoTrack()
     }
 
     Function("ensureInitialized") {
       DoorbellFrameCoordinator.registerProcessor()
       DoorbellFrameCoordinator.attachMotionDetector(motionDetector)
+      registerNetworkCallback()
     }
 
     Function("attachVideoTrack") { trackId: String ->
@@ -118,6 +129,85 @@ class DoorbellEngineModule : Module() {
 
     Function("getKioskStatus") {
       DoorbellKioskManager.getKioskStatus(appContext.reactContext)
+    }
+  }
+
+  private fun emitNetworkChanged(connected: Boolean, networkId: String, validated: Boolean) {
+    val snapshot = Triple(connected, networkId, validated)
+    synchronized(networkLock) {
+      if (lastNetworkSnapshot == snapshot) return
+      lastNetworkSnapshot = snapshot
+    }
+    try {
+      sendEvent(
+        "onNetworkChanged",
+        mapOf(
+          "connected" to connected,
+          "networkId" to networkId,
+          "validated" to validated
+        )
+      )
+    } catch (_: Throwable) {
+      // Ignore event emission if the React runtime is reloading or unavailable
+    }
+  }
+
+  private fun registerNetworkCallback() {
+    val ctx = appContext.reactContext ?: return
+    val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      ?: return
+
+    synchronized(networkLock) {
+      if (networkCallback != null) return
+      val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          val caps = cm.getNetworkCapabilities(network) ?: return
+          val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          emitNetworkChanged(hasInternet, network.networkHandle.toString(), validated)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+          val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+          val validated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+          emitNetworkChanged(hasInternet, network.networkHandle.toString(), validated)
+        }
+
+        override fun onLost(network: Network) {
+          val active = cm.activeNetwork
+          if (active == null || active == network) {
+            emitNetworkChanged(false, "", false)
+          }
+        }
+      }
+
+      try {
+        cm.registerDefaultNetworkCallback(callback)
+        connectivityManager = cm
+        networkCallback = callback
+      } catch (_: Throwable) {
+        connectivityManager = null
+        networkCallback = null
+      }
+    }
+  }
+
+  private fun unregisterNetworkCallback() {
+    val cm: ConnectivityManager?
+    val cb: ConnectivityManager.NetworkCallback?
+    synchronized(networkLock) {
+      cm = connectivityManager
+      cb = networkCallback
+      connectivityManager = null
+      networkCallback = null
+      lastNetworkSnapshot = null
+    }
+    if (cm != null && cb != null) {
+      try {
+        cm.unregisterNetworkCallback(cb)
+      } catch (_: Throwable) {
+        // Ignore if already unregistered
+      }
     }
   }
 

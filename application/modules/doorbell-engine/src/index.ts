@@ -5,6 +5,12 @@ export interface MotionDetectedEvent {
   timestamp: number;
 }
 
+export interface NetworkChangedEvent {
+  connected: boolean;
+  networkId: string;
+  validated: boolean;
+}
+
 export interface RecordingResult {
   mp4Path: string;
   thumbnailPath: string;
@@ -113,6 +119,12 @@ export function addMotionListener(
   listener: (event: MotionDetectedEvent) => void,
 ): EventSubscription | null {
   return NativeModule?.addListener('onMotionDetected', listener) ?? null;
+}
+
+export function addNetworkListener(
+  listener: (event: NetworkChangedEvent) => void,
+): EventSubscription | null {
+  return NativeModule?.addListener('onNetworkChanged', listener) ?? null;
 }
 
 const FALLBACK_KIOSK_STATUS: KioskStatus = {

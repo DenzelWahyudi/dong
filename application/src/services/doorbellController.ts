@@ -99,6 +99,7 @@ class DoorbellController {
   private pendingRemoteIce: RTCIceCandidate[] = [];
 
   private motionSub: { remove: () => void } | null = null;
+  private networkSub: { remove: () => void } | null = null;
   private presenceTimer: ReturnType<typeof setInterval> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private idleBlackoutSuppressed = false;
@@ -221,6 +222,11 @@ class DoorbellController {
       void this.handleMotionDetected(event.timestamp);
     });
 
+    this.networkSub?.remove();
+    this.networkSub = DoorbellEngine.addNetworkListener((event) => {
+      this.signaling.handleNetworkChange(event);
+    });
+
     await this.refreshTelemetry();
     await this.signaling.connect(settings);
     await this.syncCameraAndMotion();
@@ -322,6 +328,7 @@ class DoorbellController {
 
     if (this.state.initialized) {
       void this.syncCameraAndMotion();
+      this.signaling.ensureConnected();
     }
 
     const returnedFromBackground = DoorbellEngine.consumeActivityStopped();
